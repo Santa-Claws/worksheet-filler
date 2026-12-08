@@ -1,0 +1,25 @@
+[Unit]
+Description=Worksheet Automation persistent browser writer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=worksheet-browser
+Group=worksheet-browser
+WorkingDirectory=/opt/worksheet-automation/services/writer
+Environment=HOME=/var/lib/worksheet-browser
+Environment=DISPLAY=:99
+Environment=BROWSER_PROFILE_DIR=/var/lib/worksheet-browser/profile
+Environment=WORKER_PORT=3100
+Environment=WRITER_BIND_HOST=127.0.0.1
+ExecStart=/opt/worksheet-automation/services/writer/entrypoint.sh
+Restart=always
+RestartSec=5
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+ReadWritePaths=/var/lib/worksheet-browser
+
+[Install]
+WantedBy=multi-user.target

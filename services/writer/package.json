@@ -1,0 +1,7 @@
+{
+  "name": "worksheet-writer",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test ../../writer-tests/*.test.mjs" },
+  "dependencies": { "playwright": "1.55.1" }
+}

@@ -1,0 +1,1 @@
+"""Worksheet dashboard application."""
