@@ -13,6 +13,10 @@ lint:
 	node --check services/writer/src/cdp-typing.js
 	node --check services/writer/src/browser-controller.js
 	node --check services/writer/src/server.js
+	node --check services/writer/src/writer-tasks.js
+	node --check scripts/durable_google_docs_fixture.mjs
+	bash -n services/writer/browser-entrypoint.sh
+	sh -n services/writer/entrypoint.sh
 	git diff --check
 
 compose-config:

@@ -1,0 +1,13 @@
+{
+  "repository": "https://github.com/Santa-Claws/man-typer",
+  "commit": "876e9582e39bb3bd0411a63e6d5dfaac9e830d63",
+  "license": "MIT",
+  "files": {
+    "src/typing-plan.js": "253b9d05411b4727fe2cb7447f46b0821da0e85652cfe0573dc0d5aebb8c0a3a",
+    "src/typing-rhythm.js": "351f1433039690b502c151981b3e6af6d9d396c106ef5e59319615a25289eed2",
+    "src/text-analysis.js": "b6d0a39492a832dca727898933df1ef177bc33ce0cbc300e900ed964a826a1e3",
+    "src/playback.js": "1abb592fb962cbfc45dccae1a69d8332e54fccec42fd85ca3138514a5df41b34",
+    "src/word-previews.js": "eb31a0728b0b85407e2f29766072d3788491a65c812428e356324251481ae0d7",
+    "LICENSE": "effcc2ec1b06bc03a5fd1359554c037c9b1675a42109327c6b3f10c8e6d9af58"
+  }
+}

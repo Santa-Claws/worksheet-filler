@@ -33,7 +33,9 @@ _ALLOWED: dict[JobState, set[JobState]] = {
     JobState.NEEDS_LOGIN: {JobState.BROWSER_WRITING, JobState.CANCELLED},
     JobState.NEEDS_TARGET_REVIEW: {JobState.BROWSER_WRITING, JobState.CANCELLED},
     JobState.FAILED: {JobState.ANSWERING},
-    JobState.CANCELLED: set(),
+    # Only the durable resume path may use this edge, after checking the prior
+    # operation stopped; the browser handler then inspects exact document text.
+    JobState.CANCELLED: {JobState.BROWSER_WRITING},
     JobState.COMPLETED: set(),
 }
 

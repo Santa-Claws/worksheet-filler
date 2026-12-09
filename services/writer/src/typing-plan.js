@@ -1,54 +1,29 @@
-const WORD_PATTERN = /[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu;
+import { normalizeSettings as normalizeEngineSettings, iterateTypingPlan as iterateEnginePlan } from '../vendor/man-typer/src/typing-plan.js';
 
-export function normalizeSettings(settings = {}) {
-  const normalized = {
-    humanLike: Boolean(settings.humanLike ?? true),
-    typoRate: clamp(Number(settings.typoRate ?? 0), 0, 0.4),
-    correctionDelayMs: clamp(Math.round(Number(settings.correctionDelayMs ?? 450)), 50, 3000),
-    minDelayMs: clamp(Math.round(Number(settings.minDelayMs ?? 20)), 1, 1000),
-    maxDelayMs: clamp(Math.round(Number(settings.maxDelayMs ?? 65)), 1, 1000),
-    pauseIntensity: clamp(Number(settings.pauseIntensity ?? 1), 0, 3),
-  };
-  if (normalized.maxDelayMs < normalized.minDelayMs) {
-    [normalized.minDelayMs, normalized.maxDelayMs] = [normalized.maxDelayMs, normalized.minDelayMs];
-  }
-  return normalized;
+export function normalizeSettings(settings = {}, env = process.env) {
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) settings = {};
+  const normalized = normalizeEngineSettings({
+    ...settings,
+    minDelayMs: numeric(settings.minDelayMs) ? settings.minDelayMs : env.TYPING_DELAY_MS_MIN,
+    maxDelayMs: numeric(settings.maxDelayMs) ? settings.maxDelayMs : env.TYPING_DELAY_MS_MAX,
+    humanLike: typeof settings.humanLike === 'boolean' ? settings.humanLike : true,
+    typoRate: 0,
+    previewRate: 0,
+    previewWordChanges: false,
+  });
+  const mode = settings.mode ?? env.TYPING_MODE;
+  return { ...normalized, mode: mode === 'normal' ? 'normal' : 'character_by_character' };
 }
 
-/** Pure, Unicode-safe plan ported from man-typer's MIT-licensed algorithm. */
-export function createTypingPlan(text, settings = {}, random = Math.random) {
-  const config = normalizeSettings(settings);
-  const actions = [];
-  let cursor = 0;
-  for (const match of text.matchAll(WORD_PATTERN)) {
-    appendLiteral(actions, text.slice(cursor, match.index), config, random);
-    appendLiteral(actions, match[0], config, random);
-    cursor = match.index + match[0].length;
-  }
-  appendLiteral(actions, text.slice(cursor), config, random);
-  return actions;
+/** Compatibility helper: execution uses the lazy iterator, not this array. */
+export function createTypingPlan(text, settings = {}, random) {
+  return [...iterateTypingPlan(text, settings, random)];
 }
 
-function appendLiteral(actions, text, settings, random) {
-  for (const character of text) {
-    actions.push({ type: 'insert', text: character });
-    actions.push({ type: 'pause', durationMs: characterDelay(character, settings, random) });
-  }
+export function* iterateTypingPlan(text, settings = {}, random) {
+  yield* iterateEnginePlan(text, normalizeSettings(settings), random);
 }
 
-function characterDelay(character, settings, random) {
-  const base = randomInt(settings.minDelayMs, settings.maxDelayMs, random);
-  if (!settings.humanLike) return base;
-  if (/[,;:]/u.test(character)) return base + 80 * settings.pauseIntensity;
-  if (/[.!?]/u.test(character)) return base + 220 * settings.pauseIntensity;
-  if (/\s/u.test(character)) return base + 25 * settings.pauseIntensity;
-  return base;
-}
-
-function randomInt(min, max, random) {
-  return Math.floor(random() * (max - min + 1)) + min;
-}
-
-function clamp(value, min, max) {
-  return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : min;
+function numeric(value) {
+  return (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')) && Number.isFinite(Number(value));
 }

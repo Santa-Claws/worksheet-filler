@@ -30,7 +30,8 @@ def test_simple_five_steps_keep_technical_controls_in_collapsed_advanced():
     for name in ['docx-file', 'docs-target', 'prepare-server-write', 'type-server-answer', 'typing-mode', 'export', 'job-meta']:
         assert controls.controls[name] is True
     assert 'open' not in controls.details
-    assert '/server-browser/apply' in DASHBOARD_HTML
+    assert '/writing`' in DASHBOARD_HTML
+    assert '/server-browser/apply' not in DASHBOARD_HTML
     assert 'manual mapping' in DASHBOARD_HTML.lower()
     assert 'aria-live="polite"' in DASHBOARD_HTML
 
@@ -58,6 +59,8 @@ global.window = {};
     checks = r'''
 (async () => {
   assert.equal($('simple-generate').disabled, true);
+  const defaults = {mode:'character_by_character',humanLike:true,minDelayMs:70,maxDelayMs:245,pauseIntensity:1,interAnswerDelayMs:1000,typoRate:0};
+  displayTypingSettings(defaults); settingsReady = true;
   jobId = 'old'; importedTarget = 'https://docs.google.com/document/d/old/edit';
   approved = true; jobState = 'APPROVED'; slots = [{placeholder:'[Answer Here]'}];
   browserPackage = {entries:[]}; browserSequence = 8;
@@ -80,13 +83,14 @@ global.window = {};
   assert.equal($('apply-google-doc-answers').disabled, true);
   slots = [{placeholder:'[Answer Here]'}];
   global.fetch = async path => {
+    if (path === '/api/typing-settings') return {ok:true,json:async()=>({settings:defaults})};
     if (path.endsWith('/preflight')) return {ok:true,json:async()=>({status:'ready',source_verified:true,entry_count:1})};
     throw new Error('offline');
   };
   await runAction(applyAnswers);
   assert.equal(jobState, 'NEEDS_TARGET_REVIEW'); assert.equal(autoAttempted, true);
   assert.equal($('apply-google-doc-answers').disabled, true);
-  assert.match($('status').textContent, /reimport/);
+  assert.match($('status').textContent, /uncertain.*inspect|inspect.*durable/i);
   resetDocumentState(); jobId = 'draft-failure'; slots = [{placeholder:'[Answer Here]'}];
   global.fetch = async () => ({ok:true,json:async()=>({status:'FAILED',events:[{detail:'generate failed'}]})});
   await runAction(waitForGeneration);
@@ -97,14 +101,18 @@ global.window = {};
   resetDocumentState(); jobId = 'preflight-failure'; jobState = 'APPROVED'; approved = true;
   importedTarget = 'confirmed'; slots = [{placeholder:'[Answer Here]'}];
   let preflightCalls = 0;
-  global.fetch = async () => { preflightCalls++; return {ok:false,status:409,json:async()=>({detail:{message:'Preflight failed (INVALID_SETTINGS). No document edits were started.',code:'INVALID_SETTINGS',mutation_started:false}})}; };
+  global.fetch = async path => {
+    if (path === '/api/typing-settings') return {ok:true,json:async()=>({settings:defaults})};
+    preflightCalls++;
+    return {ok:false,status:409,json:async()=>({detail:{message:'Preflight failed (INVALID_SETTINGS). No document edits were started.',code:'INVALID_SETTINGS',mutation_started:false}})};
+  };
   await runAction(applyAnswers);
   assert.equal(preflightCalls, 1); assert.equal(autoAttempted, false);
   assert.equal(jobState, 'APPROVED'); assert.equal(approved, true);
   assert.match($('status').textContent, /No document edits were started/);
   assert.doesNotMatch($('status').textContent, /reimport|\{"/);
   assert.equal($('apply-google-doc-answers').disabled, false);
-  global.fetch = async () => ({ok:true,json:async()=>({id:'saved-job',status:'NEEDS_ANSWER_REVIEW',target_url:'https://docs.google.com/document/d/saved-doc/edit',analysis:{analysis:{answer_slots:[{slot_id:'s1',prompt:'Question',placeholder:'[Answer Here]'}]}},answers:[{slot_id:'s1',answer:'Saved draft'}],events:[]})});
+  global.fetch = async path => ({ok:true,json:async()=>path.endsWith('/writing') ? {status:'idle'} : {id:'saved-job',status:'NEEDS_ANSWER_REVIEW',target_url:'https://docs.google.com/document/d/saved-doc/edit',analysis:{analysis:{answer_slots:[{slot_id:'s1',prompt:'Question',placeholder:'[Answer Here]'}]}},answers:[{slot_id:'s1',answer:'Saved draft'}],events:[]}});
   await runAction(() => resumeDocument('saved-job'));
   assert.equal(jobId, 'saved-job');
   assert.equal(importedTarget, 'https://docs.google.com/document/d/saved-doc/edit');

@@ -11,6 +11,14 @@ from worksheet_core.document_operations import DocumentOperationHandler
 from worksheet_core.llm import configured_provider_from_environment
 from worksheet_core.operations import OperationQueue
 from worksheet_core.worker import OperationRunner
+from worksheet_core.writing import BrowserWritingHandler, WritingStore
+
+
+def dispatch_handlers(document_handler, writing_handler):
+    def dispatch(operation):
+        handler = writing_handler if operation.kind == 'browser_write' else document_handler
+        return handler(operation)
+    return dispatch
 
 running = True
 
@@ -29,7 +37,11 @@ def main() -> None:
         queue,
         worker_id=f"{socket.gethostname()}:{os.getpid()}",
         lease_seconds=int(os.getenv("WORKER_LEASE_SECONDS", "30")),
-        handler=DocumentOperationHandler(data_dir, provider=configured_provider_from_environment()),
+        handler=dispatch_handlers(
+            DocumentOperationHandler(data_dir, provider=configured_provider_from_environment()),
+            BrowserWritingHandler(WritingStore(data_dir / 'worksheet.db'), queue=queue,
+                                  writer_url=os.getenv('BROWSER_WRITER_BASE_URL', 'http://127.0.0.1:3100')),
+        ),
     )
     interval = float(os.getenv("WORKER_POLL_SECONDS", "2"))
     while running:

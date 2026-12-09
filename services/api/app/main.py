@@ -28,6 +28,7 @@ from worksheet_core.llm import ChatProvider, ProviderConfig, ProviderError
 from worksheet_core.models import Analysis, AnswerSlot, Location, MarkedLocation
 from worksheet_core.operations import OperationQueue
 from worksheet_core.states import JobState, transition
+from worksheet_core.writing import WritingStore
 
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 MAX_UPLOAD_BYTES = int(os.getenv("APP_MAX_UPLOAD_MB", "25")) * 1024 * 1024
@@ -227,6 +228,8 @@ class JobStore:
             job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             if job is None or job["status"] not in {"APPROVED", "DOCX_READY"} or job["auto_apply_started"]:
                 raise HTTPException(409, "automatic writing is unavailable; reimport required")
+            if db.execute("SELECT job_id FROM browser_writing_claim LIMIT 1").fetchone():
+                raise HTTPException(409, "browser is reserved by a durable writing operation")
             try:
                 db.execute("INSERT INTO automatic_write_claims VALUES (?, ?)", (job["target_document_id"], job_id))
             except sqlite3.IntegrityError as exc:
@@ -433,9 +436,11 @@ def create_app(
     password = _configured_password(admin_password)
     password_hash = bcrypt.hashpw(password.encode(), bcrypt.gensalt())
     store = JobStore(root)
+    writing = WritingStore(store.db_path)
     provider = llm_provider or _configured_llm_provider()
     app = FastAPI(title="Worksheet Automation", docs_url=None, redoc_url=None)
     app.state.store = store
+    app.state.writing = writing
 
     def authenticated_session(request: Request) -> str:
         token = request.cookies.get("worksheet_session")
@@ -448,6 +453,8 @@ def create_app(
         authenticated_session(request)
 
     def call_writer(path: str, payload: dict) -> dict:
+        if path in {"/browser/navigate", "/browser/type", "/browser/replace-anchors"}:
+            ensure_browser_unclaimed()
         if writer_request is not None:
             return writer_request(path, payload)
         base_url = os.getenv("BROWSER_WRITER_BASE_URL", "http://127.0.0.1:3100").rstrip("/")
@@ -469,6 +476,11 @@ def create_app(
             return response.json()
         except ValueError as exc:
             raise HTTPException(503, "persistent server browser returned an invalid response") from exc
+
+    def ensure_browser_unclaimed() -> None:
+        with store.connect() as db:
+            if db.execute("SELECT job_id FROM browser_writing_claim LIMIT 1").fetchone():
+                raise HTTPException(409, "browser is reserved by a durable writing operation; cancel or reconcile it first")
 
     def export_current_server_document() -> tuple[bytes, str, str | None]:
         if writer_document_export is not None:
@@ -764,6 +776,60 @@ def create_app(
             "settings": settings,
         }
 
+    @app.get("/api/browser/status")
+    def browser_status(_: None = Depends(authenticated)) -> dict:
+        try:
+            return call_writer("/browser/status", {})
+        except Exception:
+            return {"connected": False, "authentication": "unknown", "editor_ready": False,
+                    "document_open": False, "busy": False, "error_code": "BROWSER_UNAVAILABLE"}
+
+    def effective_typing_settings(settings: dict) -> dict:
+        normalized = call_writer("/typing-settings", {"settings": settings})
+        effective = normalized.get("settings") if isinstance(normalized, dict) else None
+        if not isinstance(effective, dict) or effective.get("mode") not in {"normal", "character_by_character"} or effective.get("typoRate") != 0:
+            raise HTTPException(503, "writer returned invalid effective typing settings")
+        return effective
+
+    @app.post("/api/typing-settings")
+    def typing_settings(request: ServerBrowserApplyRequest, _: None = Depends(authenticated)) -> dict:
+        return {"settings": effective_typing_settings(request.settings)}
+
+    @app.get("/api/jobs/{job_id}/writing")
+    def writing_status(job_id: str, _: None = Depends(authenticated)) -> dict:
+        store.get(job_id)
+        return writing.status(job_id) or {"status": "idle"}
+
+    @app.post("/api/jobs/{job_id}/writing", status_code=202)
+    def enqueue_writing(job_id: str, request: ServerBrowserApplyRequest, _: None = Depends(authenticated)) -> dict:
+        job = store.get(job_id)
+        if job["status"] not in {"APPROVED", "DOCX_READY"}:
+            raise HTTPException(409, "approve answers before queuing writing; use safe resume for interrupted operations")
+        payload = automatic_write_payload(job, request.settings)
+        if not job["source_text_sha256"]:
+            raise HTTPException(409, "reimport this legacy job to capture an exact source baseline before durable writing")
+        payload["settings"] = effective_typing_settings(request.settings)
+        try:
+            return writing.enqueue(job_id, payload)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/jobs/{job_id}/writing/cancel", status_code=202)
+    def cancel_writing(job_id: str, _: None = Depends(authenticated)) -> dict:
+        store.get(job_id)
+        try:
+            return writing.cancel(job_id)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/jobs/{job_id}/writing/resume", status_code=202)
+    def resume_writing(job_id: str, _: None = Depends(authenticated)) -> dict:
+        store.get(job_id)
+        try:
+            return writing.resume(job_id)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     @app.post("/api/jobs/{job_id}/server-browser/preflight")
     def preflight_server_browser_answers(job_id: str, request: ServerBrowserApplyRequest, _: None = Depends(authenticated)) -> dict:
         job = store.get(job_id)
@@ -831,6 +897,7 @@ def create_app(
 
     @app.post("/api/jobs/{job_id}/server-browser/prepare", status_code=201)
     def prepare_server_browser_write(job_id: str, request: BrowserWritePrepareRequest, _: None = Depends(authenticated)) -> dict:
+        ensure_browser_unclaimed()
         job = store.get(job_id)
         if JobState(job["status"]) not in {JobState.APPROVED, JobState.DOCX_READY, JobState.PAUSED, JobState.NEEDS_TARGET_REVIEW}:
             raise HTTPException(409, "approve reviewed answers before browser writing")

@@ -5,6 +5,7 @@ import { chromium } from 'playwright';
 
 import { BrowserController, parseGoogleDocsTarget, validateReplacementEntries } from './browser-controller.js';
 import { createTypingPlan, normalizeSettings } from './typing-plan.js';
+import { WriterTasks } from './writer-tasks.js';
 
 const port = Number(process.env.WORKER_PORT || 3100);
 const MAX_REQUEST_BYTES = 128 * 1024;
@@ -37,14 +38,35 @@ async function readJson(request) {
   }
 }
 
+export function createBrowserConnector({
+  connect = () => chromium.connectOverCDP(process.env.BROWSER_CDP_URL || 'http://127.0.0.1:9222', { timeout: 5000 }),
+  sleep: wait = sleep,
+} = {}) {
+  let browser, pending;
+  return async () => {
+    if (browser?.isConnected()) return browser;
+    if (!pending) {
+      pending = (async () => {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const candidate = await connect();
+            if (!candidate.isConnected()) throw new Error('disconnected');
+            browser = candidate;
+            candidate.on('disconnected', () => { if (browser === candidate) browser = null; });
+            return candidate;
+          } catch {
+            if (attempt === 1) throw new Error('persistent browser connection unavailable; open the browser or reauthenticate');
+            await wait(250);
+          }
+        }
+      })().finally(() => { pending = null; });
+    }
+    return pending;
+  };
+}
+
 function createPersistentBrowserController() {
-  let browser;
-  return new BrowserController({
-    connect: async () => {
-      browser ||= await chromium.connectOverCDP('http://127.0.0.1:9222');
-      return browser;
-    },
-  });
+  return new BrowserController({ connect: createBrowserConnector() });
 }
 
 function errorStatus(error) {
@@ -52,18 +74,52 @@ function errorStatus(error) {
 }
 
 function interAnswerDelay(settings) {
-  const value = settings?.interAnswerDelayMs ?? 0;
+  const value = settings?.interAnswerDelayMs ?? Number(process.env.TYPING_INTER_ANSWER_DELAY_MS || 0);
   if (!Number.isInteger(value) || value < 0 || value > MAX_INTER_ANSWER_DELAY_MS) {
     throw new Error(`interAnswerDelayMs must be an integer from 0 to ${MAX_INTER_ANSWER_DELAY_MS}`);
   }
   return value;
 }
 
+function effectiveTypingSettings(settings = {}) {
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('settings must be an object');
+  return { ...normalizeSettings(settings), interAnswerDelayMs: interAnswerDelay(settings), typoRate: 0 };
+}
+
 export function createWriterServer({ controller = createPersistentBrowserController(), sleep: wait = sleep } = {}) {
   let browserBusy = false;
+  const tasks = new WriterTasks(controller);
   return http.createServer(async (request, response) => {
+    if (request.method === 'POST' && request.url === '/typing-settings') {
+      try { const body = await readJson(request); json(response, 200, { settings: effectiveTypingSettings(body.settings) }); }
+      catch (error) { json(response, 400, { error: error.message, error_code: 'INVALID_SETTINGS' }); }
+      return;
+    }
+    if (['GET', 'POST'].includes(request.method) && request.url === '/browser/status') {
+      try { json(response, 200, { ...await controller.status(), busy: browserBusy || !!tasks.active, typing_defaults: effectiveTypingSettings() }); }
+      catch { json(response, 200, { connected: false, authentication: 'unknown', editor_ready: false, document_open: false, busy: browserBusy || !!tasks.active, error_code: 'BROWSER_UNAVAILABLE', typing_defaults: effectiveTypingSettings() }); }
+      return;
+    }
+    if (request.method === 'POST' && ['/browser/tasks', '/browser/tasks/status', '/browser/tasks/cancel'].includes(request.url)) {
+      try {
+        const body = await readJson(request);
+        if (request.url === '/browser/tasks/status') { json(response, 200, tasks.snapshot(tasks.get(body.taskId))); return; }
+        if (request.url === '/browser/tasks/cancel') { json(response, 200, tasks.cancel(body.taskId)); return; }
+        parseGoogleDocsTarget(body?.targetUrl);
+        validateReplacementEntries(body?.entries);
+        if (body.entries.length !== 1) throw new Error('tasks execute one checkpointed answer at a time');
+        if (typeof body.sourceTextSha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(body.sourceTextSha256)) throw new Error('sourceTextSha256 is required');
+        if (!Number.isSafeInteger(body.expectedAnchorCount) || body.expectedAnchorCount < 1 || body.expectedAnchorCount > 100) throw new Error('invalid expectedAnchorCount');
+        if (body.settings !== undefined && (!body.settings || typeof body.settings !== 'object' || Array.isArray(body.settings))) throw new Error('settings must be an object');
+        body.settings = effectiveTypingSettings(body.settings);
+        json(response, 202, tasks.start(body, browserBusy));
+      } catch (error) {
+        json(response, error.httpStatus || 400, { error: error.message, error_code: error.error_code || 'INVALID_TASK', verified: false });
+      }
+      return;
+    }
     const browserRequest = request.url.startsWith('/browser/');
-    if (browserRequest && browserBusy) {
+    if (browserRequest && (browserBusy || tasks.active)) {
       json(response, 409, { error: 'browser is busy', error_code: 'BROWSER_BUSY', verified: false });
       return;
     }
@@ -107,6 +163,11 @@ export function createWriterServer({ controller = createPersistentBrowserControl
     }
     if (request.method === 'GET' && request.url === '/health') {
       json(response, 200, { status: 'ok', profile: process.env.BROWSER_PROFILE_DIR || '/browser-profile' });
+      return;
+    }
+    if (request.method === 'POST' && request.url === '/browser/text') {
+      try { const body = await readJson(request); json(response, 200, await controller.readTargetText(body.targetUrl)); }
+      catch { json(response, 409, { error: 'targeted text inspection unavailable; no edits attempted', error_code: 'INSPECTION_FAILED' }); }
       return;
     }
     if (request.method === 'GET' && request.url === '/browser/current-document.docx') {

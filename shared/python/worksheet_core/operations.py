@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -53,12 +55,18 @@ class OperationQueue:
             if "error_detail" not in columns:
                 db.execute("ALTER TABLE operations ADD COLUMN error_detail TEXT NOT NULL DEFAULT ''")
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         db = sqlite3.connect(self.database_path)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA busy_timeout=5000")
-        return db
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA busy_timeout=5000")
+            with db:
+                yield db
+        finally:
+            # sqlite's own context manager commits/rolls back but does not close.
+            db.close()
 
     def enqueue(self, job_id: str, kind: str, payload: dict[str, Any] | None = None) -> int:
         if not job_id or not kind:
@@ -87,9 +95,9 @@ class OperationQueue:
     def claim_next(self, worker_id: str, *, lease_seconds: int) -> Operation | None:
         if not worker_id or lease_seconds <= 0:
             raise ValueError("worker_id and a positive lease duration are required")
-        now = int(self.clock())
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            now = int(self.clock())
             row = db.execute(
                 """
                 SELECT id, job_id, kind, payload_json, attempt
@@ -123,27 +131,48 @@ class OperationQueue:
 
     def complete(self, operation_id: int, worker_id: str) -> bool:
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = int(self.clock())
             cursor = db.execute(
                 """
                 UPDATE operations
                 SET status='completed', completed_at=?, lease_owner=NULL, lease_expires_at=NULL
-                WHERE id=? AND status='running' AND lease_owner=?
+                WHERE id=? AND status='running' AND lease_owner=? AND lease_expires_at>?
                 """,
-                (int(self.clock()), operation_id, worker_id),
+                (now, operation_id, worker_id, now),
             )
         return cursor.rowcount == 1
 
     def fail(self, operation_id: int, worker_id: str, detail: str) -> bool:
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = int(self.clock())
             cursor = db.execute(
                 """
                 UPDATE operations
                 SET status='failed', error_detail=?, lease_owner=NULL, lease_expires_at=NULL
-                WHERE id=? AND status='running' AND lease_owner=?
+                WHERE id=? AND status='running' AND lease_owner=? AND lease_expires_at>?
                 """,
-                (detail[:500], operation_id, worker_id),
+                (detail[:500], operation_id, worker_id, now),
             )
         return cursor.rowcount == 1
+
+    def owns_operation(self, operation_id: int, worker_id: str) -> bool:
+        """Check a live lease before a cooperative handler performs side effects.
+
+        This is a snapshot, not fencing of an external browser action. Handlers
+        must stop on False (or a database error) and check between actions.
+        Worker identifiers must be unique per runner instance.
+        """
+        with self._connect() as db:
+            row = db.execute(
+                """
+                SELECT 1 FROM operations
+                WHERE id=? AND status='running' AND lease_owner=? AND lease_expires_at>?
+                """,
+                (operation_id, worker_id, int(self.clock())),
+            ).fetchone()
+        return row is not None
 
     def status(self, operation_id: int) -> str | None:
         with self._connect() as db:
@@ -154,12 +183,14 @@ class OperationQueue:
         if lease_seconds <= 0:
             raise ValueError("a positive lease duration is required")
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = int(self.clock())
             cursor = db.execute(
                 """
                 UPDATE operations
                 SET lease_expires_at=?
-                WHERE id=? AND status='running' AND lease_owner=?
+                WHERE id=? AND status='running' AND lease_owner=? AND lease_expires_at>?
                 """,
-                (int(self.clock()) + lease_seconds, operation_id, worker_id),
+                (now + lease_seconds, operation_id, worker_id, now),
             )
         return cursor.rowcount == 1

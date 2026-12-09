@@ -1,183 +1,142 @@
 # Technical implementation and review guide
 
-This describes the current implementation, not a roadmap. Paths are relative to the repository root. It contains no deployment credentials, document identities, or worksheet content. The application is a single-administrator worksheet assistant with an explicit human review gate, a persistent interactive Chromium session, and separate document-processing and browser-writing processes. It is not an unattended Google login service or a transactional document editor.
+This describes the server-side browser implementation, including durable writing. It is an evolutionary refactor: FastAPI, SQLite, the parser/providers, Chromium, Playwright/CDP and noVNC remain. No Google Docs API, browser extension, broker or additional production dependency was introduced. Publication/deployment credentials and real worksheets do not belong in this repository.
 
-## 1. Components and file map
+## 1. Components and responsibilities
+
+```text
+Dashboard -> authenticated FastAPI -> SQLite operations/jobs/checkpoints
+                                       ^              |
+                                  leased worker -------+-> Node command executor
+                                                            |
+                                                           CDP
+                                                            |
+                              browser service: Chromium + display + VNC/noVNC
+                                               persistent private profile
+```
 
 | Path | Responsibility |
 | --- | --- |
-| `services/api/app/main.py` | FastAPI application factory, password/session authentication, SQLite `JobStore`, uploads/imports, queued work submission, approval, artifacts, browser orchestration, authenticated noVNC proxy. |
-| `services/api/app/dashboard.py` | Embedded HTML/JavaScript dashboard; simple Google Docs flow plus advanced upload/export/manual typing. No separate frontend build. |
-| `shared/python/worksheet_core/parser.py`, `models.py` | DOCX text/table analysis, stable answer-slot identities, locations, document context and excluded/manual fields. |
-| `shared/python/worksheet_core/media.py` | Embedded-media hashes/dimensions and optional Tesseract OCR evidence. |
-| `shared/python/worksheet_core/generation.py`, `llm.py` | Structured draft request/validation and OpenAI-compatible HTTP or Codex CLI completion transports. |
-| `shared/python/worksheet_core/exporter.py` | Save a separate completed DOCX, replacing textual slots without deliberately replacing media. |
-| `shared/python/worksheet_core/states.py` | Job-state enum and allowed-transition graph. |
-| `shared/python/worksheet_core/operations.py`, `worker.py` | Durable SQLite operation queue and claim/execute/complete-or-fail runner. |
-| `shared/python/worksheet_core/document_operations.py` | Worker handlers for `analyze`, `generate`, and `export_docx`, including job events. |
-| `shared/python/worksheet_core/browser_write.py` | Python Google Docs target parsing and expiring write-session secret helpers. |
-| `services/worker/app/main.py` | Serial polling worker, configured provider, signal handling. |
-| `services/writer/src/server.js` | Node HTTP writer, validation/body limits, in-process browser-request exclusion, Playwright CDP connection. |
-| `services/writer/src/browser-controller.js` | Current-tab discovery, paired import snapshot, preflight, deterministic marker selection/replacement, full-text export verification. |
-| `services/writer/src/cdp-typing.js`, `typing-plan.js` | CDP text insertion and Unicode-aware character pacing. |
-| `services/writer/entrypoint.sh` | Xvfb, window manager, Chromium, VNC/noVNC services and watched Node server. |
-| `compose.yaml`, service `Dockerfile`s, `deploy/worksheet-writer.service` | Container definitions and a host writer unit; these are not equivalent, turnkey deployments. |
-| `scripts/google_docs_e2e.mjs`, `google_docs_api_e2e.py`, `google_docs_verify.mjs` | Opt-in real-cloud fixture creation, writer/API exercise, and independent final TXT assertion. |
-| `scripts/refresh_google_doc_baseline.py`, `resume_approved_google_doc.py` | Restricted operator recovery and exact-prefix reconciliation helpers, not general automatic resume. |
-| `tests/`, `writer-tests/`, `Makefile` | Python/Node regression suites and executable verification targets. |
+| `services/api/app/main.py` | Dashboard authentication, uploads/imports, approval, queue submission/status/cancellation/resume, artifact serving and authenticated remote-browser proxy. |
+| `services/api/app/dashboard.py` | Existing embedded frontend; five-step workflow, advanced settings, persistent explicit preferences, progress and browser hints. |
+| `shared/python/worksheet_core/parser.py`, `models.py`, `media.py` | DOCX/table analysis, answer slots, document context, media inventory and optional OCR. |
+| `generation.py`, `llm.py`, `exporter.py` in the same package | Validated draft generation, configured provider transport and separate completed-DOCX export. |
+| `operations.py`, `worker.py`, `document_operations.py` | SQLite operation leases, renewing runner and existing analysis/generation/export handlers. |
+| `shared/python/worksheet_core/writing.py` | Durable browser reservation, per-answer journal, execution coordination, cancellation, exact-state reconciliation and verified checkpoints. |
+| `services/worker/app/main.py` | Serial dispatcher: `browser_write` goes to the writing handler; other kinds retain the existing handler. |
+| `services/writer/src/server.js`, `writer-tasks.js` | Private command HTTP API, bounded CDP reconnection and asynchronous single-answer task handles. |
+| `services/writer/src/browser-controller.js` | Target selection, snapshot exports, marker navigation, editor-focus guards, replacement and whole-document verification. |
+| `typing-plan.js`, `cdp-typing.js`, `services/writer/vendor/man-typer/` | Thin adapter around the pinned portable Man-Typer planner and playback. |
+| `services/writer/browser-entrypoint.sh` | Chromium/display/VNC supervisor; sole owner of the persistent profile. |
+| `services/writer/entrypoint.sh`, `deploy/` | Writer-only process and independent systemd browser/writer units. |
+| `compose.yaml` | Browser-owned network namespace shared by application processes; only dashboard port published. |
 
-## 2. Normal Google Docs workflow
+## 2. Normal workflow and API contracts
 
-1. **Open browser.** The dashboard opens a popup immediately in the click handler, then requests `/api/browser/connect`. The user signs into Google in that remote browser and opens/selects the intended worksheet. Dashboard authentication and Google authentication are separate.
-2. **Confirm/import.** `/api/jobs/import-current-google-doc` asks the writer for `/browser/current-document.docx`, saves an immutable-by-convention `original.docx` under the job data directory, records the Google target and source-text digest, and queues `analyze`. An ordinary DOCX upload does not acquire a Google target or an automatic-write baseline.
-3. **Queued analysis.** The worker parses the saved DOCX and media, stores analysis JSON and moves `UPLOADED` to `PARSED`. The UI polls the job endpoint; this is not synchronous model processing inside the request.
-4. **Generate drafts.** `/generate` queues `generate`. The worker records `ANSWERING`, calls the configured completion provider, saves validated drafts, then records `NEEDS_ANSWER_REVIEW`. Generation does not edit Google Docs.
-5. **Review and approve.** The user edits the displayed answers and explicitly approves them. `/approve` validates known slot IDs, nonempty answers and the 10,000-character per-answer limit, persists the reviewed text and transitions to `APPROVED`. Every detected slot needs an answer. The UI locks approved answers; there is no simple post-approval editing loop.
-6. **Read-only preflight.** The dashboard calls `/server-browser/preflight` before Apply. It validates settings, target, current exported text and exact canonical marker count without keyboard input or deletion. A failure preserves approval and adds diagnostics. Preflight does not prove that Google Find selectors will work later, reserve the document, or prevent collaborator edits.
-7. **Apply.** `/server-browser/apply` builds a batch from persisted approved answers, claims the document durably, then invokes `/browser/replace-anchors`. The writer repeats source checks before editing. Only a fully verified ordered batch becomes `COMPLETED`. The API can be called directly without the separate preflight request, but Apply itself still performs source validation.
+1. **Open browser:** the authenticated dashboard opens the protected noVNC portal. Google login is manual; dashboard and Google sessions are separate.
+2. **Confirm document:** `POST /api/jobs/import-current-google-doc` captures a consistent TXT–DOCX–TXT snapshot, saves the original DOCX privately, records its Google identity/exact TXT SHA-256, and queues analysis.
+3. **Generate:** the existing worker parses the document, then handles queued draft generation. Neither step writes to Google Docs.
+4. **Review/approve:** the user edits and explicitly approves every answer. The API persists validated text. Automatic writing never accepts client-supplied replacement answers.
+5. **Apply:** settings are resolved by the writer, displayed, and checked by the existing read-only preflight. `POST /api/jobs/{id}/writing` returns HTTP 202 after an atomic queue/journal/reservation transaction. The worker, not that HTTP request or dashboard tab, owns execution.
 
-The automatic path requires every slot to have the literal, case-sensitive placeholder `[Answer Here]`. The parser accepts more marker spelling/spacing variants than this path supports. Blank answer cells and noncanonical markers use export or the advanced manual-focus fallback, not guessed browser coordinates.
+Main endpoints:
 
-The dashboard can reload a persisted job through its `?job=` query parameter. This restores saved drafts/status, not an interrupted automatic writer process. Its polling loop is bounded and may time out before a slow worker finishes; a UI timeout is not proof that the underlying operation stopped.
+- `GET /api/browser/status`: connection/editor/authentication hints plus effective deployment typing defaults. A disconnected writer returns a clear unavailable status, not evidence of logout.
+- `POST /api/typing-settings`: resolve explicit overrides through the writer's normalization; no separate Python timing defaults.
+- `GET /api/jobs/{id}/writing`: durable status, verified count, current sequence, per-entry states, elapsed time and an estimated remaining time. It does not return raw checkpoint text or answers.
+- `POST /api/jobs/{id}/writing/cancel`: persist a cooperative cancellation request.
+- `POST /api/jobs/{id}/writing/resume`: enqueue explicit reconciliation of a paused/cancelled operation; it does not authorize overwriting divergent text.
 
-## 3. Snapshot and browser-write invariants
+The dashboard reconnects through `?job=` and polls the persisted writing state separately from its ordinary action lock. Closing the page never cancels execution. Explicit user typing overrides are stored in the dashboard browser's localStorage, not synchronized across devices. Writer defaults load first; absent preferences do not silently override deployment settings. Browser status refresh is slower while the page is hidden.
 
-### Paired import baseline
+The older `/server-browser/apply`, `/prepare` and `/type` APIs remain compatibility/advanced surfaces. The normal dashboard no longer uses synchronous Apply. Legacy Apply retains its batch timeout and does not acquire the new per-answer recovery semantics. Global durable claims block legacy/manual browser mutations while a durable operation owns the browser. Manual focused typing remains weaker than verified marker replacement and must not be represented as equivalent.
 
-`BrowserController.exportCurrentDocument()` exports **TXT → DOCX → TXT** with the browser's authenticated request context. Each stage checks target identity and is paced. The two TXT SHA-256 values must match before the DOCX and digest are returned. The API validates the identity/digest response headers and persists the digest as `source_text_sha256`.
+## 3. Literal input and Man-Typer
 
-“Exact text” here means UTF-8 TXT export after removing an initial BOM and normalizing CRLF to LF. It is not a hash of raw HTTP bytes or the DOCX archive. New imports use this exact exported-text digest for later source checks, avoiding lossy comparisons between DOCX-extracted text and Google's TXT serialization. The controller retains a whitespace-normalized `sourceContext` fallback when no digest is supplied; that fallback is weaker and is not the normal current import path.
+The prior pipeline could select instant entry twice: the dashboard selected/sent `normal`, and the controller injected a `normal` fallback. Both main-path overrides are removed. Only explicitly resolved `normal` requests use bulk insertion; the ordinary path is paced.
 
-This detects text changes across the import window, not every possible transient edit or image/layout-only change. Automatic Apply verifies text, not a complete document/media/layout snapshot.
+The portable modules are vendored byte-exact from `Santa-Claws/man-typer`, branch `behavioral-engine`, commit `876e9582e39bb3bd0411a63e6d5dfaac9e830d63`. See [typing-engine.md](docs/typing-engine.md), its provenance manifest and [third-party notices](THIRD_PARTY_NOTICES.md). Vendoring was chosen because the upstream package is private/unpublished and installing its whole extension or requiring recursive Git checkouts would add unrelated machinery. Hash tests make upstream updates deliberate and reviewable.
 
-### Focus, Find, and replacement
+Execution uses upstream lazy planning and upstream playback, preserving graphemes and the input UTF-16 sequence. Corrections, temporary substitutions and word previews are forced off, regardless of supplied aliases. A repeatable seed permits deterministic timing tests. The compatibility `createTypingPlan()` still materializes an array; actual execution uses the iterator. Input storage/native segmentation is still O(n); do not claim constant total memory.
 
-For current-document import, `currentPage()` uses the only page when there is at most one; with multiple tabs it disables Playwright's CDP focus emulation and requires exactly one page reporting actual `document.hasFocus()`. Ambiguous focus fails rather than relying on tab enumeration. Automatic batches find a page matching the prepared target in the first browser context and repeatedly check that the page remains present and on that document.
+`normalizeSettings()` is the authority for deployment defaults and explicit settings. It reads `TYPING_MODE` and delay bounds, and returns normalized effective values. The upstream balanced profile defaults to 70–245 ms; the supplied Compose environment explicitly selects 20–65 ms. These are distinct configurations, not two silent frontend defaults. Inter-answer delay is honored by the Python coordinator between verified answers, with ownership/cancellation checks in at most 100 ms sleep slices.
 
-`selectFirstAnchor()` does not edit the document. It:
+CDP playback awaits an editor-focus guard before each insertion and checks cancellation before sends and after waits. Focus inspection has a three-second default deadline and checks target/cancellation every 25 ms while waiting. A timeout stops before deletion when possible; after deletion it remains an uncertain partial write. A late readonly focus result cannot resume insertion. Timers are cleaned on every exit. This abandons only the wait for a readonly evaluation, not an in-flight mutation. A separate 25 ms bridge interrupts long planned pauses; already dispatched CDP/HTTP work cannot be revoked. Progress counts acknowledged UTF-16 units, not grapheme counts or a guarantee that Google has synchronized the text.
 
-- Opens Find with `Control+f`, clears any stale query, and waits for a stable empty counter.
-- Uses `input[aria-label="Find in document"]` and `.appsDocsUiWizFindbarFindInputCounter`.
-- Requires exactly one counter with English `ordinal of total` text and the expected remaining marker count, stable across three polls.
-- Steps backward using the uniquely visible/enabled `[aria-label="Previous"]` control until ordinal one, then focuses the search input and independently confirms that counter again.
-- Enforces a whole-helper deadline (eight seconds by default) and target checks. Missing, ambiguous, stale, localized or changed Find UI fails closed.
+**Google Docs can change input independently of the engine.** Live probes reproduced straight-quote/apostrophe conversion through Google's smart quotes. The writer never normalizes that difference into success; it reports `EDITOR_AUTOCORRECT` and leaves the entry unverified. Automatic capitalization, spelling correction and substitutions can also interfere. For exact literal input, configure the dedicated automation account's Tools → Preferences appropriately. The application does not silently change those account-wide preferences. Partial edits require reconciliation/restoration, not an automatic undo.
 
-The caller closes Find with Escape, checks target identity, then sends a real Backspace to delete Google's selected canvas range. CDP `Input.insertText` alone does not replace that range. It inserts the approved answer only after deletion. Before each replacement it requires the entire current TXT export to equal the expected text; after insertion it checks the entire expected export, polling up to twenty times for export visibility. Success adds the sequence to the in-memory completed list. This is stronger than counting removed markers, but it is not rollback.
+## 4. Document identity, placement and verification
 
-### CDP typing and limits
+### Baseline
 
-`typeWithCdp()` uses one `Input.insertText` action in normal mode, or a character/pause plan in character-by-character mode. Executed plans force `typoRate: 0`; optional pause/cancel callbacks exist, but automatic Apply does not expose a durable pause/resume control loop. Its callback checks target identity before actions. Unicode and newlines are tested. Focus within the matching page is still an important trust boundary, especially for manual typing.
+Import exports authenticated **TXT → DOCX → TXT**. The two exact TXT digests must agree before the API accepts the snapshot. TXT normalization removes only an initial BOM and converts CRLF to LF: whitespace, list prefixes and trailing characters otherwise matter. A weak legacy DOCX-context fallback is not accepted as the baseline for new durable writes.
 
-The writer accepts at most 100 replacement entries, contiguous sequence numbers starting at one, unique slot IDs, canonical anchors and nonempty safe answers without embedded anchors. Its answer limit is 20,000 characters, while approval is stricter at 10,000. The HTTP body limit is 128 KiB: a batch can exceed it even when individual answers are valid. The API's Apply timeout is 600 seconds; a long character-paced batch can outlive that request budget.
+The current-document importer identifies actual focused tabs rather than trusting enumeration order. Writing targets the stored document explicitly. Target identity is rechecked around exports, selection and insertions. A matching tab alone does not prove editor focus.
 
-## 4. Persistence, concurrency, and failure semantics
+### Marker selection and focus
 
-SQLite `worksheet.db` stores jobs/source paths, analysis/answers/artifacts, login sessions, job events, remote-browser sessions, manual browser-write sessions, operation records and `automatic_write_claims`. Jobs and transitions survive process restarts. `JobStore.transition()` validates the state graph and atomically writes status plus an event. Same-state diagnostic notes also enter `job_events`; this is an application audit trail, not a tamper-evident log.
+Automatic placement supports the literal, case-sensitive `[Answer Here]` marker. The parser recognizes additional structures, but arbitrary blanks/noncanonical markers require mapping or the advanced fallback.
 
-The main successful state paths are:
+The writer clears Find, waits for a stable empty counter, searches the exact marker, validates one English `ordinal of total` counter, walks backward to ordinal one, and independently confirms the expected remaining count. The selector helper has a whole-operation deadline. Missing, localized or ambiguous controls stop before deletion. Escape closes Find; the writer requires actual editor focus before Backspace deletes the selected canvas range. During insertion it continues checking document identity and editor focus. Losing focus does not cause automatic clicks into an unproven destination.
 
-```text
-UPLOADED -> PARSED -> ANSWERING -> NEEDS_ANSWER_REVIEW -> APPROVED
-APPROVED -> DOCX_READY                         (separate DOCX export)
-APPROVED or DOCX_READY -> BROWSER_WRITING -> COMPLETED
-```
+Each command executes one approved answer. It validates a fresh full source export before selection and compares the entire expected TXT afterward. The first answer reuses that just-validated source read instead of immediately exporting the same source again. Later entries in the legacy batch still require a fresh pre-edit read. Post-edit verification is never removed. The equality loop is bounded by attempts and elapsed time.
 
-The state graph also contains mapping review, login, pause, target review, failure and cancellation states. Their presence does not mean every state has a complete dashboard action or automatic recovery implementation. Failed generation can be requeued when analysis exists; the endpoint and transition graph constrain other retries.
+### Tabs require a second verification channel
 
-### Document-operation queue
+Live probes showed a real document tab (`w:tab` in authenticated DOCX) exported as eight spaces by Google TXT. Comparing literal `\t` directly to TXT wrongly rejects a correct document; treating spaces alone as proof of a tab would wrongly accept a corrupt one.
 
-`OperationQueue` uses WAL, a busy timeout, `BEGIN IMMEDIATE` claims, and exclusive expiring leases. A partial unique index deduplicates active `(job_id, kind)` operations. Claims increment attempts; completion/failure updates require the current owner. The worker defaults to a 30-second lease and a two-second idle poll interval.
+For tab-bearing answers, the writer compares Google's TXT projection but returns **`verified:false`**, `text_verified:true`, and `requires_structured_verification:true`. Only the durable Python coordinator may complete verification, using a consistent paired DOCX export, matching document identity/TXT hash, and an exact literal DOCX text comparison against the original plus approved replacements. Recovery must repeat that structured check before checkpointing a tab answer. The projection applies only to newly inserted tabs; source text is not generally whitespace-normalized. Legacy batch clients cannot treat a structured-verification request as full success.
 
-**Important limitation:** although `heartbeat()` exists, `OperationRunner` does not renew leases during handler execution. A second worker can reclaim a long-running operation after expiry. This is lease-based recovery, not exactly-once processing. Handler state checks may reject replay rather than resume it. Exceptions mark the operation failed; job failure is recorded only where the state graph permits it. Failed operations are not automatically retried by the runner.
+## 5. Durable execution, concurrency and recovery
 
-### Automatic writing
+SQLite WAL remains the only queue/database. Additive tables retain a private run payload and expected text, per-entry states/digests/task handles/timing, and a single-browser reservation. The existing per-document claim also protects compatibility paths. A run transaction reserves the browser and inserts the queue item before returning 202; duplicates/conflicts are rejected rather than silently creating another writer.
 
-`claim_automatic_write()` atomically sets `BROWSER_WRITING` and `auto_apply_started=1` and inserts a per-document claim before contacting the writer. This blocks duplicate automatic starts across API processes. The Node server additionally rejects concurrent `/browser/` requests with `BROWSER_BUSY` inside that one process; it is not a distributed lock against users or other CDP clients.
+`OperationRunner` renews the lease in a background thread, defaulting to one third of the lease duration. Ownership includes status, owner and unexpired lease. Expired owners cannot renew, complete or fail. A lost/errored heartbeat sets a lease-loss event; handlers check ownership around side effects. This is cooperative fencing, not revocation of an already dispatched remote command. Use unique worker IDs. Exceptions are logged/persisted as fixed safe details rather than raw document/provider tracebacks.
 
-A normal API return/error releases the document claim in `finally`. On an automatic-write exception or invalid completion response the API records `NEEDS_TARGET_REVIEW` and requires reimport, even if no edit is known to have started. A process crash can leave a stale claim and a writing state for operator reconciliation. The code does not silently clear these on restart.
+The Node executor has an in-process browser mutex and a bounded cache of task metadata. Start/status/cancel are short requests; an answer can continue while the initiating connection closes. Task status, cancellation and health remain accessible while a task runs. Node memory is deliberately **not** the durable journal: after a writer restart the Python coordinator inspects the recorded task/document state before deciding anything.
 
-**Partial writes are not rolled back.** Deletion, partial typing or earlier verified replacements can remain in the live Doc after a later failure. The writer returns stage, mutation flag and completed sequences where known; unknown errors must not be interpreted as proof of no mutation. The API saves conservative fixed diagnostics and emits per-entry automatic verification events only after the entire batch succeeds. There is **no durable automatic per-entry checkpoint** and no automatic remaining-only resume.
+Entry states include pending, writing, verified and uncertain/failed outcomes. A verified checkpoint atomically stores the expected after-state and sequence before the next answer. Completed answers are not replayed. Elapsed timing informs an approximate ETA; it is not a deadline or synchronization guarantee.
 
-The older/manual write-session APIs do persist ordered confirmations, expiry and a secret digest. That sequence bookkeeping is distinct from the automatic replacement loop. Advanced `/server-browser/type` checks target and inserts at the operator-focused location, then records progress; it does not verify where the text landed or compare a full export before declaring manual completion.
+Reconciliation rules:
 
-### Export/network errors and recovery
+- Known live task: observe/cancel that same task, never submit a duplicate.
+- Exact full before-state with no live task: an inspected retry can proceed.
+- Exact full after-state: independently satisfy all applicable verification, then checkpoint without retyping.
+- Partial text, external modifications, ambiguous state, wrong target or failed verification: pause without editing.
+- Cancellation: stop further work and settle/reconcile the active command. Unsettled commands retain the browser claim. There is deliberately no force-clear/abandon shortcut that could allow overlapping writers.
 
-Exports are paced at roughly 1.5 seconds between successful TXT reads. `exportWithBackoff()` retries HTTP **429 only**, for at most four total attempts, using exponential waits starting at five seconds and considering `Retry-After`; a value over sixty seconds stops retrying. Network exceptions and HTTP 5xx are **not retried** by this helper. The post-edit equality loop retries mismatched text, not an exception thrown by an export request. Provider transports likewise do not implement a general retry policy.
+Resume is explicit and follows the state graph, including the inspected cancelled-to-writing path. A partial answer usually needs restoration to an exact known boundary or a new import after safe resolution; it is not arbitrary substring repair. Operator-only legacy helpers remain separate from the durable recovery protocol.
 
-Historical export failures cannot be assigned a root cause from current code/tests alone. An operator-reported recovery split of 23 completed entries plus 4 remaining entries is not evidence of built-in automatic resume, nor a result reproduced by this review.
+**Writes are not transactional and have no rollback.** A stopped answer may have had its marker deleted or some characters inserted. Collaborator edits can race any observation; full verification detects divergence but does not provide a Google server-side compare-and-swap. No autonomous destructive repair is promised.
 
-- `refresh_google_doc_baseline.py` is an operator-only tool for an unchanged stopped legacy job. It checks target, paired-export digest, original/current analysis, embedded-image hashes and image placement, and absence of active claims; it rechecks job state transactionally before restoring approval and recording an event. It does not edit the cloud document. It must not be used to reset an arbitrary partially edited source.
-- `resume_approved_google_doc.py:verified_prefix()` is a read-only pure function. It accepts only one exact match between current text and a successive prefix of approved replacements. Divergence/ambiguity fails. It does not obtain exports, verify media/identity itself, reset a job or submit a remaining batch. Constructing and verifying remaining-only recovery is an operator responsibility.
+HTTP calls have bounded timeouts, not a single 600-second budget for a whole slow worksheet. Default per-answer execution cap is four hours, configurable up to one day with `BROWSER_WRITING_MAX_TASK_SECONDS`. Export requests have explicit per-request timeouts and a bounded total retry window; HTTP 429 uses paced backoff, and transient network/5xx failures have bounded retries. Errors never skip verification. The writer reconnects stale CDP handles with two bounded attempts, coalescing concurrent connection requests.
 
-## 5. DOCX interpretation and model context
+## 6. Browser persistence and deployment
 
-The parser walks top-level paragraphs/tables in document order, accumulates text context, uses the previous paragraph or row context as a prompt, and assigns UUID5 slot IDs from location/prompt/placeholder. Table row zero is treated as headers. Explicit text markers become answer slots; recognizable image/drawing requests are classified separately. Empty table cells under answer-like headers may become text slots, while observation/evidence keywords and ambiguous blanks require user input. This is heuristic classification, not arbitrary-form understanding: nested structures, repeated markers in a single block, unusual headers and image-only questions need review.
+Browser infrastructure and the writer now have independent lifecycles. The browser supervisor alone owns Xvfb/Chromium/VNC/noVNC and the private persistent profile. The writer attaches through CDP; restarting it does not terminate Chromium. The browser service checks ownership, enforces restrictive permissions and an advisory lock, refuses an existing Chromium singleton rather than deleting it blindly, and restores the previous session. Shutdown verifies the CDP browser PID before requesting `Browser.close`, then stops/reaps its owned children. The supplied browser supervisor requires Node 22 for its built-in WebSocket support.
 
-Media inspection reports embedded-file SHA-256, byte counts, dimensions and optional OCR. OCR defaults to false. It rejects oversized media/pixel dimensions and records unavailable/empty output; declared evidence statuses do not imply implemented confidence scoring. OCR results are stored alongside analysis but **are not fed into `generate_drafts()`**. Generation uses `Analysis.document_context`, not image bytes or OCR evidence. Image-only instructional context is therefore unavailable to the model even when the DOCX contains an image. Compose's vision-related environment fields do not constitute an implemented vision-generation path.
+Read-only inspection of the existing deployment found a consistent persistent profile path, correct ownership/private permissions and loopback controls. It did not establish local profile loss or the cause of Google's previous authentication expiry. The legacy combined service did demonstrably couple writer restarts to the browser/display control group. Google can still expire/revoke a session independently of local persistence.
 
-Generation supplies every slot with question plus the full document context, preset and a bounded additional instruction in one JSON request. Document text is explicitly labeled untrusted, but prompt instructions are not a security sandbox. Repeating context for each slot can make requests large; there is no token-aware chunking. Responses are filtered to known unique slot IDs and nonempty text; missing answers remain for review. Confidence values and HTTP(S) source links are normalized, not independently fact-checked or fetched. No browsing/research agent is implemented.
+[Deployment/migration instructions](docs/setup-proxmox.md) cover the independent systemd units and an idle maintenance window. Never start two browsers against the same profile. Back up profile/state privately while stopped, preserve UID/GID/path, and do not remove singleton files from a live browser. Code updates must not silently restart an active writer. Migrating the existing combined browser service requires a controlled browser restart; this is not the same as updating only Node.
 
-`export_completed_docx()` saves `Completed.docx` separately from the original, replaces marker spans across runs, and fills mapped blank cells. It does not intentionally rewrite image content, but this is a python-docx serialization, not a byte-preservation guarantee for arbitrary Word features. Some unusual paragraph/cell structures are outside its replacement assumptions.
+Compose shares the browser network namespace with API/worker/writer so loopback CDP/writer/noVNC remains private while the dashboard port alone is published. This avoids adding an unauthenticated cross-container CDP proxy. Recreating the namespace owner can require recreating namespace-sharing services; follow the documented maintenance sequence. Docker runtime/build validation is separate from YAML structural testing.
 
-## 6. Providers and dependencies
+Browser/auth status uses bounded DOM/connection evidence; `unknown` is not proof of logout, and an editor hint is not proof of permission to modify a particular document. An account chooser yields `account_selection_required` unless an actually focused, signed-in editor is detected. For mixed states the probe disables Playwright's emulated focus before checking actual document focus; a stale background chooser must not override the active editor. Document probes run concurrently with individual deadlines instead of ignoring tabs after an arbitrary first-three cutoff. Temporary inspection sessions are detached after success/failure/timeout, and a late attachment is released without later focus changes or evaluation. This distinction was reproduced after successful production document creation despite old chooser tabs. Manual account selection/reauthentication remains available through the protected browser portal. No Google password storage, cookie importer, automated credential entry or MFA bypass was added.
 
-`requirements.txt` pins FastAPI, Uvicorn (standard extras), python-multipart, python-docx, Pydantic, Pillow, pytesseract, bcrypt and httpx. The writer manifest pins Playwright; its Docker image uses system Chromium and Node 22. Python service images use Python 3.12 and install Tesseract. The checked local tests ran with the existing virtual environment, not freshly rebuilt containers. `pytest` and YAML tooling used by development targets are not listed as production requirements; `websockets` is imported by the API and currently supplied through the Uvicorn standard dependency set.
+## 7. Existing parsing/provider/security boundaries
 
-Public-release preparation updated Playwright from 1.52.0 to 1.55.1 to resolve the reported browser-download certificate-verification advisory while retaining Node 18 compatibility. The public snapshot passed all Node tests and `npm audit` reported no known vulnerabilities at preparation time. This dependency update was not applied to a running authenticated browser as part of publication; repeat live browser acceptance when upgrading an installation. Neither this audit result nor earlier live evidence guarantees future advisories or compatibility with every Chromium version.
+The parser is heuristic, not arbitrary-form understanding. It walks document text/tables, assigns stable slots and distinguishes image requests/manual evidence. OCR defaults off. OCR/media evidence is not currently fed into the draft model: image-only instructional context remains a limitation. The application never generates images or fills drawing/photo/image placeholders. Completed DOCX export is a separate python-docx serialization, not byte-preservation of every Word feature.
 
-- **`ChatProvider`:** OpenAI-compatible `/v1/chat/completions` HTTP JSON transport, with optional bearer key or key file, configured model/temperature/timeout and `response_format: json_object`. Provider labels do not select separate vendor SDKs. Other services must implement that protocol; no independent vendor integrations are implied.
-- **`CodexCliProvider`:** worker configuration selects it with `LLM_PROVIDER=codex-cli`. The CLI must already be installed and have a separately provisioned subscription/OAuth login in the configured isolated `LLM_CODEX_HOME`. It executes ephemeral, read-only-sandbox Codex with user config/rules ignored and an isolated working directory. Prompt JSON goes via **stdin** (`-`), not a large command-line argument; the response is read from a temporary output file. CLI stderr/output are not exposed as provider errors. There is no dashboard Codex-login wizard or bundled CLI installation in the Dockerfiles.
-- **Configuration divergence:** the worker calls `configured_provider_from_environment()`, which supports Codex; the API's separate `_configured_llm_provider()` only constructs `ChatProvider`. Current draft generation is queued to the worker, so that worker's configuration is decisive. Compose does not wire all Codex-specific paths/installation settings. Review this before treating any provider as configured end to end.
+Draft generation retains full textual context, validated structured answers and a human approval gate. OpenAI-compatible HTTP transport and subscription-backed Codex CLI remain. Codex must be separately installed/authenticated in an isolated home; large prompts use stdin. Compose does not provision that login or every Codex-specific setting. The worker's provider configuration is decisive for queued generation. There is no independent browsing/research agent or token-aware chunking.
 
-## 7. Authentication and deployment boundaries
+Dashboard authentication is single-administrator bcrypt plus random expiring SQLite sessions; no built-in TLS, login throttling or explicit CSRF-token layer was added. Cookies remain HttpOnly/SameSite=Lax with `secure=False`; review proxy/TLS hardening before remote use. noVNC portal access remains session-bound and expiring. Raw writer/CDP/VNC endpoints are unauthenticated private capabilities, not public APIs. Profile/state/checkpoint databases contain sensitive content and must stay outside Git.
 
-The API requires `ADMIN_PASSWORD_FILE` outside explicit test injection, hashes the password with bcrypt at startup, and stores random eight-hour session tokens in SQLite. Its cookie is HttpOnly, SameSite=Lax and **`secure=False`**. Remote-browser portal tokens last ten minutes by default and are bound to the digest of the owning dashboard session; both HTTP assets and WebSocket access validate ownership and expiry. There is one shared administrator scope, not per-user job authorization. There is no explicit CSRF-token layer, login throttling or built-in TLS termination.
+Chromium still uses `--no-sandbox` in the supplied restricted-container launcher. Service isolation and no-new-privileges do not restore Chromium's sandbox. Review that deployment decision; do not expose this prototype directly to the Internet. See [SECURITY.md](SECURITY.md).
 
-The writer API has no application authentication: loopback/private-network placement is its security boundary. Current defaults bind the writer control HTTP port, Chromium CDP, noVNC/websockify and VNC to loopback. The authenticated API proxy is the intended remote route. Do not publish those raw control endpoints; a browser profile is a logged-in account capability. Keep data directories, reports, profiles and secret mounts outside public repository content and restrict their filesystem access. Model providers receive extracted worksheet text by design.
+## 8. Tests, evidence and review
 
-**Compose is not currently a verified working browser deployment.** API/writer are separate containers, but API writer/remote URLs default to its own loopback; writer/noVNC also bind their own container loopback. `expose` does not fix those bindings, and the current Compose environment does not connect these services by internal service URLs. Review bind hosts, internal authentication/network isolation, shared-volume permissions and service addresses deliberately before deployment. Do not solve this by exposing unauthenticated browser controls publicly. Secret-file references and declared volumes are deployment inputs, not supplied credentials.
+Run `make test`, `make lint` and `make compose-config` after installing the documented development dependencies. Most regression tests use generated documents, real temporary SQLite databases, fake provider/browser boundaries and local HTTP servers. Upstream portable-engine tests also exercise its optional features, but the worksheet adapter always disables text-altering effects. Counts, final results and limitations belong in [the refinement report](docs/refinement-report.md).
 
-Chromium is launched with **`--no-sandbox`**; no-new-privileges and an unprivileged service user do not restore its browser sandbox. This requires an explicit isolation decision. TLS and hardened cookie/proxy settings must be supplied/reviewed for remote access. The writer entrypoint uses **`node --watch`** to reload HTTP code without intentionally restarting Chromium; deploy only when no write is active. Reloading resets in-memory locks/progress and can interrupt a partial edit. A full service restart also affects the browser session. Health endpoints are liveness checks, not proof of Google login, export availability or safe focus.
+Live acceptance is opt-in and uses only newly created ownership-recorded Google Docs. `scripts/durable_google_docs_fixture.mjs` prepares/restores an owned fixture; `scripts/durable_browser_acceptance.py` exercises real import/analysis/approval/queue/worker/writer with a deterministic draft provider, observes intermediate typing, closes the dashboard client, and checks persistence/final contents. It is not a real-model-generation test. Set private report paths and `E2E_CDP_URL`/`BROWSER_WRITER_BASE_URL` explicitly as needed. `E2E_LITERAL_QUOTES=1` exercises the account-preference-sensitive quote case. Never commit generated DOCX, reports, screenshots or cloud identities.
 
-## 8. Verification and reproducible commands
-
-Observed local verification of this working tree:
-
-- `make test`: **91 Python tests passed**, with one Starlette/httpx deprecation warning; **53 Node tests passed**.
-- `make lint`: Python compilation, Node syntax checks and `git diff --check` passed.
-- `make compose-config`: YAML structural check passed; Docker was unavailable, so this was **not** `docker compose config`, an image build or a service-connectivity test.
-
-Run from repository root with the required development tools already installed:
-
-```sh
-make test                         # defaults to .venv/bin/python; override PYTHON if needed
-make lint
-make compose-config
-make fixture                      # tests/test_core.py, not a cloud test
-```
-
-Most Python tests use temporary databases/generated DOCX documents, fake providers or injected writer transports. Node tests use simulated pages/CDP/export responses or local HTTP servers. They exercise queue leases/state gates, approval, source hashes, selector/counter safety, focus selection, partial-write rejection, redaction, preflight and recovery invariants. They do not prove that today's live Google UI/network/authentication behaves like those simulations.
-
-Opt-in cloud commands are separate and **create/modify real test Google Docs**:
-
-```sh
-make e2e-google-docs
-E2E_COMPLEX=1 make e2e-google-docs
-make e2e-google-docs-api
-```
-
-These require an already signed-in persistent browser, locally reachable CDP/writer endpoints, and for the API harness a running API/worker with a real provider and the expected local data-directory configuration. They are operator-local harnesses, not portable Compose smoke tests. Set `E2E_REPORT_DIR` to a private example location such as `/var/lib/example-app/e2e-reports` rather than relying on machine-specific defaults. The API harness uses local database access to create/delete a short-lived dashboard session, verifies fixture ownership before approving deterministic reviewed answers, checks real provider draft facts, and independently asserts final exported TXT. Reports can contain generated answers and live document identities: do not publish them. No live cloud run was performed as part of this documentation verification, and the local unit counts must not be presented as cloud E2E passes.
-
-## 9. Reviewing-agent checklist
-
-- [ ] Follow the persisted approved-answer path; ensure no client-supplied text bypasses approval in the automatic API.
-- [ ] Check exact TXT normalization/hash semantics and paired-snapshot race limits; do not substitute DOCX context equality for the current digest.
-- [ ] Exercise missing/ambiguous/localized Find controls, focus changes, target navigation and collaborator edits; verify no mutation is claimed safe without evidence.
-- [ ] Treat timeouts, failed exports and partial typing as uncertain document state; test no blind replay, stale claims and operator reconciliation.
-- [ ] Address the missing durable automatic per-entry checkpoint and worker lease renewal before promising unattended restart/resume or multiple-worker safety.
-- [ ] Keep arbitrary blanks/manual-focus typing distinct from verified anchor replacement; inspect parser/exporter structural assumptions.
-- [ ] Do not claim OCR/vision supplies image-only model context; inspect the actual generation payload.
-- [ ] Validate provider installation/login and worker configuration, especially subscription-backed Codex and stdin transport, without publishing credentials.
-- [ ] Review 128 KiB batch limits, repeated full context, character-typing time budgets, 429-only retries and unhandled transient network/5xx failures.
-- [ ] Verify real deployment connectivity/bindings, private control surfaces, TLS/cookie/CSRF/login-hardening decisions, no-sandbox isolation and idle-only code reloads.
-- [ ] Separate synthetic regression results from opt-in fresh-document cloud evidence; audit generated artifacts and repository history separately before publication.
+Review priorities: malformed completion receipts; tab-vs-spaces structural verification; losing a lease during an in-flight insertion; active-task recovery after writer loss; source divergence; cancellation-settle timeouts; focus theft/localized Find UI; profile ownership and graceful shutdown; portal expiry; private control ports; and differences between isolated synthetic evidence and live Google behavior. A server reboot and an authenticated Google-session restart require separately documented evidence, not inference from unit tests.

@@ -10,26 +10,27 @@ Self-hosted, single-user worksheet automation with reviewed text answers and a s
 2. **Confirm current Google Doc** to capture a read-only source snapshot and queue analysis.
 3. **Generate drafts** using document text and your configured model provider.
 4. **Review and approve** the editable answers explicitly.
-5. **Apply answers**. Read-only preflight checks the target, source snapshot, markers, and typing settings before automatic replacement.
+5. **Apply answers**. Read-only preflight checks the target, source snapshot, markers, and effective typing settings, then queues a durable writing operation. Watch verified progress, cancel, or explicitly reconcile a stopped operation. Closing the dashboard does not stop the worker.
 
 Advanced mode contains DOCX upload/export, raw target URLs, typing controls, and the manual focused-location fallback.
 
 ### What is supported
 
-- FastAPI dashboard/API, SQLite WAL job metadata, and a leased Python operation queue for analysis, generation, and DOCX export.
+- FastAPI dashboard/API, SQLite WAL metadata, and a renewing leased queue for analysis, generation, DOCX export, and per-answer-checkpointed browser writing.
 - Canonical `[Answer Here]` markers, paragraph/table reading order, and conservative classification of blank table cells and image requests.
 - Codex CLI and configurable JSON/chat-model providers. Large CLI prompts travel over stdin, not command arguments.
 - Exact Google TXT source baselines paired with DOCX snapshots. Each replacement is checked against the entire expected exported text.
-- Instant or character-by-character CDP typing, with no generated typos in the writer path.
+- Paced grapheme-safe CDP typing through the pinned portable Man-Typer engine; no generated typos/previews/substitutions. Instant mode is explicit, not the dashboard default. See [typing-engine.md](docs/typing-engine.md).
+- Independent browser/writer lifecycles, persistent private browser state, bounded reconnects, browser/authentication hints, and persistent explicit dashboard preferences.
 - Read-only inspection of existing DOCX images, optional local OCR, and media-preserving DOCX export. Image/drawing/photo requests are never generated or filled.
 
 ## Local development
 
-Prerequisites: Python 3.11+ compatible with the pinned dependencies, Node.js 18+ (Node.js 22 recommended for development), npm, and Make.
+Prerequisites: Python 3.11+ compatible with the pinned dependencies, Node.js 18+ for writer/tests, npm, and Make. The supplied browser supervisor requires Node.js 22; use Node.js 22 for a complete deployment.
 
 ```sh
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt pytest
+.venv/bin/pip install -r requirements.txt pytest PyYAML
 npm ci --prefix services/writer --ignore-scripts
 make test
 make lint
@@ -64,23 +65,24 @@ Visit `http://127.0.0.1:8080/`. Generation needs an explicitly configured provid
 - Keep dashboard passwords, API keys, browser profiles, Codex credentials, source documents, and SQLite databases outside Git.
 - Bind the dashboard to loopback or a trusted private interface. Use an authenticated HTTPS reverse proxy or SSH tunnel for remote access. The application is **not hardened for direct public-Internet exposure**.
 - CDP, VNC, noVNC, and writer-control endpoints must remain private. They provide powerful access to an authenticated browser.
-- `compose.yaml` is a deployment scaffold, not a verified one-command Google Docs setup. The API's default writer/noVNC URLs and the writer's loopback binds assume same-host operation; isolated Compose services require deliberate private networking/proxy configuration. Do not solve connectivity by publishing raw browser-control ports.
-- See [docs/setup-proxmox.md](docs/setup-proxmox.md) and the illustrative systemd writer unit under `deploy/`.
+- `compose.yaml` shares the browser's network namespace so control ports stay loopback-only; only the dashboard is published. Docker build/runtime testing is still required before treating it as a turnkey deployment. Do not publish raw browser-control ports.
+- See [docs/setup-proxmox.md](docs/setup-proxmox.md) for migration from the combined service and independent systemd browser/writer units. Never launch two Chromium processes against the same profile.
 
 ## Known limitations — important before review or use
 
 - Automatic Google Docs placement supports exact `[Answer Here]` markers, not arbitrary blank boxes. Unanchored table cells require manual mapping.
 - Google Docs is a changing canvas-based UI. Its selectors and keyboard behavior are not a stable API; English Find controls are currently assumed.
 - Google sign-in is interactive in the server browser. This is not a cookie-import, CAPTCHA-bypass, or automated MFA system.
-- Writes are **fail-stop, not transactional**. An interrupted operation can leave a correctly filled prefix or an uncertain edit. Never blindly replay the full batch. There is no complete automatic durable checkpoint/resume workflow yet.
-- Google TXT export is an external dependency. Intermittent verification-export failures have occurred; not every historical upstream cause was recoverable. The current implementation retries HTTP 429 with bounded backoff, but does not generally retry network/5xx failures.
+- Writes are **fail-stop, not transactional**. Durable verified checkpoints and exact-state reconciliation prevent blind replay; partial/divergent text still requires restoration to a known boundary rather than guessed repair. Unsettled tasks retain the browser claim. See [durable-writing.md](docs/durable-writing.md).
+- Google TXT export remains an external dependency. Bounded HTTP 429/network/5xx retries do not guarantee availability; failed verification never becomes success.
+- Google's smart quotes/capitalization/spelling/substitution settings can alter literal text independently of Man-Typer. Configure the dedicated automation account appropriately; the app does not silently change account-wide preferences. Smart punctuation mismatches stop unverified. Literal tabs additionally require paired DOCX verification because Google TXT exports them as spaces.
 - OCR is disabled by default. Unreadable or image-only evidence must not be presented as analysed when OCR is unavailable. Vision configuration fields are not proof of an implemented vision pipeline.
 - The writer entrypoint uses Chromium `--no-sandbox` for restricted environments. Treat deployment isolation, the service account, and private control ports as essential—not equivalent to a normal Chromium sandbox.
-- `node --watch` reloads the writer without intentionally restarting Chromium, but deployments during a write can interrupt it. Full writer-service restarts can also require Google sign-in again.
+- Writer restarts no longer intentionally restart Chromium under the separated deployment. Updates during a write may still interrupt the active answer; recovery inspects actual state. Google may expire a persisted login independently. Do not infer reboot/session guarantees from local tests.
 
 ## Verification and review
 
-The release preparation passed **91 Python tests** and **53 Node writer tests**, plus `make lint`. Live acceptance has also covered contextual questions, Unicode/multiline answers, repeated markers, deliberately stale Find positions, multi-page synthetic documents, and an operator-authorized field worksheet with independent full-text and embedded-media checks. These tests do not guarantee every Google Docs layout or future UI revision.
+See [the refinement report](docs/refinement-report.md) for current commands, actual test results, live acceptance evidence and unverified scenarios. The original public baseline passed 91 Python and 53 Node tests; those historical counts are not the current suite or evidence of complete new-architecture cloud acceptance. No test guarantees every Google Docs layout or future UI revision.
 
 For another reviewing agent, provide the repository URL and ask it to read `TECHNICAL.md`, run the local checks, and focus on the safety/limitations checklist there. Do not provide runtime credentials or real worksheets as review fixtures.
 
