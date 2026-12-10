@@ -8,14 +8,18 @@ import time
 from pathlib import Path
 
 from worksheet_core.document_operations import DocumentOperationHandler
+from worksheet_core.file_jobs import FileJobStore
+from worksheet_core.file_operations import FileOperationHandler
 from worksheet_core.llm import configured_provider_from_environment
 from worksheet_core.operations import OperationQueue
 from worksheet_core.worker import OperationRunner
 from worksheet_core.writing import BrowserWritingHandler, WritingStore
 
 
-def dispatch_handlers(document_handler, writing_handler):
+def dispatch_handlers(document_handler, writing_handler, file_handler=None):
     def dispatch(operation):
+        if operation.kind.startswith('file_') and file_handler is not None:
+            return file_handler(operation)
         handler = writing_handler if operation.kind == 'browser_write' else document_handler
         return handler(operation)
     return dispatch
@@ -41,6 +45,7 @@ def main() -> None:
             DocumentOperationHandler(data_dir, provider=configured_provider_from_environment()),
             BrowserWritingHandler(WritingStore(data_dir / 'worksheet.db'), queue=queue,
                                   writer_url=os.getenv('BROWSER_WRITER_BASE_URL', 'http://127.0.0.1:3100')),
+            FileOperationHandler(FileJobStore(data_dir)),
         ),
     )
     interval = float(os.getenv("WORKER_POLL_SECONDS", "2"))

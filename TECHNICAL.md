@@ -1,5 +1,56 @@
 # Technical implementation and review guide
 
+## Current default: file-first document completion
+
+The default dashboard and Compose stack now use direct file editing. The browser architecture below is retained as a **legacy subsystem**, not a prerequisite for file jobs. See [operations and limitations](docs/file-first-operations.md) and [measured verification](docs/file-first-report.md).
+
+```text
+File dashboard -> authenticated /api/document-jobs -> SQLite file_jobs + operations
+                                                       |
+                                                 renewing worker
+                                                       |
+                     immutable originals -> maps/target registry -> bounded HTTP completion
+                                                       |
+                              immutable, strict plan -> explicit digest approval
+                                                       |
+                                   deterministic DOCX/native PDF edits in staging
+                                                       |
+                         reopen + placement/structure/hash checks -> isolated PDF preview
+                                                       |
+                                         atomic versioned artifacts + reports
+```
+
+| Module | Current responsibility |
+|---|---|
+| `file_jobs.py` | Additive job metadata; original file roles/hashes; immutable registry/plan access; transactional stage submission, revisions, approval and deletion |
+| `file_docx.py` | Body reading order; physical-cell/marker/blank discovery; conservative manual-input rules; narrow run-preserving edits and package verification |
+| `file_pdf.py` | Native text-form discovery/editing and reference text extraction; non-form pages explicitly manual |
+| `file_plans.py` | Pydantic `extra=forbid` proposals/operations/plans; canonical digest; known IDs/actions/evidence, complete coverage and duplicate checks |
+| `file_operations.py` | Analyze/generate/preview/apply stages; source checks, bounded evidence/batches, one schema-repair retry, live lease/cancel checkpoints, fenced artifact publication |
+| `file_settings.py` | Saved non-secret reasoning/vision role configuration; controlled secret paths; legacy HTTP environment inheritance; honest capability flags |
+| `file_render.py` | Unique LibreOffice profile in bubblewrap read-only system mounts, private work mount, no network, disabled macros, argv/resource bounds and killable process group |
+| `file_backup.py` | Explicit offline SQLite backup plus artifacts; new-destination restore and original-hash verification |
+| `services/api/app/file_routes.py`, `file_dashboard.py` | Isolated API namespace and default UI; escaped model/document text; manual revision editing, history, previews and downloads |
+| Existing `operations.py`, `worker.py` | Reused transactional claims, renewal, stale-owner refusal, sanitized handler errors and restart recovery |
+
+### Data and revision rules
+
+`file_jobs` stores bounded JSON metadata in the same WAL database as existing jobs/operations. The new namespace avoids changing old clients' marker-centric contracts. Originals live under `jobs/ID/originals/FILE_ID/source.ext`; names never determine storage paths. Per-file maps and immutable registry revisions live under `maps/`; strict plans under `plans/REVISION.json`; completed artifacts under `outputs/REVISION/`, unapproved ones under `drafts/REVISION/`. A cancelled attempt may leave unadvertised staging data after a hard kill; normal completion/failure cleans its private staging directory. Do not treat such data as published outputs. Retention cleanup beyond explicit job deletion remains future work.
+
+Targets bind to file ID, source SHA-256 and exact structural path/range plus precondition digest. The editor never accepts a model-provided locator. DOCX marker edits operate in reverse range order within the original paragraph's runs. Empty physical cells use their existing paragraph. Non-target paragraph sequences, table/merge/section geometry and other package parts are checked after reopen. Multiple markers can have the same text but distinct occurrence IDs. Unsupported fields/drawings/content controls are not treated as empty cells. Word reflow is permitted; previews are not a Microsoft Word layout guarantee.
+
+Source/role additions lock at analysis. Target corrections produce a new registry; plan changes produce a new plan and invalidate approval. Approval covers canonical plan data, not an editable answer dictionary supplied at apply time. Apply checks current registry/revision/digest and every original input hash. Previously applied digests return their original operation ID instead of applying twice. The handler checks a running matching unexpired lease after taking a write transaction before every durable publication. Queues serialize active stages per job. Late model results cannot publish after cancellation.
+
+The inference pipeline is deliberately bounded: a maximum configured batch, lexically ranked local reference chunks, strict JSON, and at most one schema repair per batch. It is **not yet the tool-requesting evidence/calculation loop proposed for P1**. Quotes/citations require human review: evidence IDs have validated provenance, but exact-quote matching/automatic factual review are not implemented. Token usage/cost are `null` when the provider did not report them; no invented usage is shown. The legacy Codex CLI agent is not exposed to new file jobs because its shell/read tools are not an appropriate document-completion boundary.
+
+### Deployment and compatibility
+
+Base `compose.yaml` contains only non-root API/worker, with an operator-stable data volume and loopback-published API. It does not share a browser network namespace. `compose.legacy-browser.yaml` retains the old standalone four-service topology; use it deliberately, not as an override on top of the base file. `/browser` serves the prior dashboard. Existing native browser units and source trees are not restarted by the new native installation.
+
+The file API uses a same-origin custom-header requirement and Origin validation for mutations in addition to existing cookie auth; legacy route CSRF remains unchanged. Secure cookies are an operator HTTPS option and login attempts are throttled per client in process. Defaults are for a trusted single administrator, not public multi-user hosting. Parser processes run as the application account in deployment; general Python document parsing is not independently process-sandboxed. LibreOffice conversion has a stricter filesystem/network sandbox and fails closed when namespaces are unavailable. Docker build/runtime verification is separate from YAML checks; see the report for exactly what ran.
+
+## Legacy browser subsystem (preserved reference)
+
 This describes the server-side browser implementation, including durable writing. It is an evolutionary refactor: FastAPI, SQLite, the parser/providers, Chromium, Playwright/CDP and noVNC remain. No Google Docs API, browser extension, broker or additional production dependency was introduced. Publication/deployment credentials and real worksheets do not belong in this repository.
 
 ## 1. Components and responsibilities

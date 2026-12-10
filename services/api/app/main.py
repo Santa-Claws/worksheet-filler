@@ -452,6 +452,9 @@ def create_app(
     def authenticated(request: Request) -> None:
         authenticated_session(request)
 
+    from app.file_routes import install_file_routes
+    install_file_routes(app, root, authenticated)
+
     def call_writer(path: str, payload: dict) -> dict:
         if path in {"/browser/navigate", "/browser/type", "/browser/replace-anchors"}:
             ensure_browser_unclaimed()
@@ -599,19 +602,35 @@ def create_app(
     def login_page() -> str:
         return '<form method="post"><label>Password <input name="password" type="password"></label><button>Sign in</button></form>'
 
+    login_failures: dict[str, list[float]] = {}
+
     @app.post("/login")
-    def login(password: Annotated[str, Form()]) -> RedirectResponse:
-        if not bcrypt.checkpw(password.encode(), password_hash):
+    def login(request: Request, password: Annotated[str, Form()]) -> RedirectResponse:
+        address = request.client.host if request.client else 'local'
+        now = time.monotonic()
+        recent = [stamp for stamp in login_failures.get(address, []) if now - stamp < 60]
+        if len(recent) >= 10:
+            raise HTTPException(429, 'Too many login attempts; retry in one minute.')
+        encoded = password.encode()
+        if len(encoded) > 72 or not bcrypt.checkpw(encoded, password_hash):
+            login_failures[address] = [*recent, now]
             raise HTTPException(401, "invalid credentials")
+        login_failures.pop(address, None)
         response = RedirectResponse("/", status_code=303)
-        response.set_cookie("worksheet_session", store.new_session(), httponly=True, samesite="lax", secure=False)
+        response.set_cookie("worksheet_session", store.new_session(), httponly=True, samesite="lax",
+                            secure=os.getenv('APP_SECURE_COOKIES', 'false').lower() == 'true')
         return response
 
     @app.get("/", response_class=HTMLResponse)
     def dashboard(request: Request):
         if not store.session_valid(request.cookies.get("worksheet_session")):
             return RedirectResponse("/login", status_code=303)
-        return HTMLResponse(DASHBOARD_HTML, headers={"Cache-Control": "no-store"})
+        from app.file_dashboard import FILE_DASHBOARD_HTML
+        return HTMLResponse(FILE_DASHBOARD_HTML, headers={"Cache-Control": "no-store"})
+
+    @app.get('/browser', response_class=HTMLResponse, dependencies=[Depends(authenticated)])
+    def browser_dashboard():
+        return HTMLResponse(DASHBOARD_HTML, headers={'Cache-Control': 'no-store'})
 
     @app.post("/api/jobs/upload", status_code=201)
     async def upload(file: UploadFile = File(...), _: None = Depends(authenticated)) -> dict[str, str]:

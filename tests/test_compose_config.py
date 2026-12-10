@@ -17,7 +17,7 @@ def _env_keys(path: Path) -> set[str]:
 
 def test_compose_security_defaults_are_documented_and_not_public() -> None:
     env_keys = _env_keys(ROOT / ".env.example")
-    compose = yaml.safe_load((ROOT / "compose.yaml").read_text())
+    compose = yaml.safe_load((ROOT / "compose.legacy-browser.yaml").read_text())
 
     required = {
         "APP_BIND_IP", "APP_PORT", "ADMIN_PASSWORD_SECRET_FILE", "OCR_ENABLED", "OCR_LANGUAGES",
@@ -66,7 +66,7 @@ def test_writer_code_updates_do_not_require_restarting_the_signed_in_browser() -
 
 
 def test_compose_shared_loopback_namespace_keeps_control_ports_private() -> None:
-    services = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]
+    services = yaml.safe_load((ROOT / "compose.legacy-browser.yaml").read_text())["services"]
     browser = services["browser"]
     assert browser["entrypoint"] == ["/app/browser-entrypoint.sh"]
     assert browser["volumes"] == ["browser_profile:/browser-profile"]

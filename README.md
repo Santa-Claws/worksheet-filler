@@ -1,89 +1,72 @@
-# Worksheet Filler
+# Hermit Document Completion · Worksheet Filler
 
-Self-hosted, single-user worksheet automation with reviewed text answers and a server-side Google Docs browser. The internal application/package name is **Worksheet Automation**.
+Self-hosted, single-administrator **file-first** document completion. Upload multiple DOCX/PDF worksheets and references, review a source-bound edit plan, and download the actual original-format files with PDF previews and verification reports. No Google service, Chromium, Node, browser profile, Redis or hosted SaaS is required for the core workflow. Reasoning uses your configured OpenAI-compatible endpoint, including a local endpoint.
 
-**Start with [TECHNICAL.md](TECHNICAL.md) for the implementation and review guide.** See [docs/google-docs-e2e.md](docs/google-docs-e2e.md) for opt-in live testing.
+## Start here
+
+- [Installation, provider setup, update, backup/restore and exact limits](docs/file-first-operations.md)
+- [Technical architecture and legacy compatibility](TECHNICAL.md)
+- [Implementation report and verification results](docs/file-first-report.md)
+- [Preserved browser workflow](docs/legacy-browser-readme.md) · [Optional live browser tests](docs/google-docs-e2e.md)
 
 ## Workflow
 
-1. **Open browser** and sign in to Google in the protected remote-browser view.
-2. **Confirm current Google Doc** to capture a read-only source snapshot and queue analysis.
-3. **Generate drafts** using document text and your configured model provider.
-4. **Review and approve** the editable answers explicitly.
-5. **Apply answers**. Read-only preflight checks the target, source snapshot, markers, and effective typing settings, then queues a durable writing operation. Watch verified progress, cancel, or explicitly reconcile a stopped operation. Closing the dashboard does not stop the worker.
+1. Upload one or more targets and reference/data files; select each role and add instructions.
+2. **Analyze & draft** discovers structural response areas, classifies them, and queues bounded draft generation. Jobs continue after closing the dashboard. Configure a provider first, or enter reviewed answers manually.
+3. Review table row/column labels, classifications, answer text and evidence. Missing measurements/images remain manual. Save changes as a new immutable plan revision.
+4. **Preview draft**, then approve the exact revision/digest.
+5. **Apply & verify** edits only new local copies. Download completed DOCX/native-form PDF, LibreOffice previews, and JSON/Markdown reports. Originals are never overwritten; old output revisions stay available.
 
-Advanced mode contains DOCX upload/export, raw target URLs, typing controls, and the manual focused-location fallback.
+| Input / target | Implemented scope |
+|---|---|
+| DOCX | Specific repeated/split-run marker occurrences, contextual empty physical table cells (merged/nested tables included), empty paragraph after a question, explicit underscore ranges |
+| DOCX preservation | Non-target text/runs, table grids/merges, sections, media and other package parts; complex OOXML is read-only |
+| Reference DOCX / PDF / UTF-8 text | Bounded excerpts with file/hash/location provenance; no arbitrary embedded links followed |
+| PDF targets | Unique writable native **text** form fields; conservative single-line Latin/font/size checks |
+| Images / static or scanned PDF | Stored and disclosed as manual input; no invented visual interpretation or generic overlay editing |
+| Output verification | Source preconditions, exact structural placement, preserved content, hashes, reopened previews and rendered answer-text checks; user visual review remains required |
 
-### What is supported
+**Not yet implemented:** visual/OCR chart understanding, static/rotated PDF overlays and overflow pages, calculation dependencies, rich editable equations, inserting images or new response paragraphs, selected regeneration, public research and extracted generic browser-control APIs. Separate vision settings are saved, but visual extraction is not enabled by them. No automatic assignment submission or simulated authorship.
 
-- FastAPI dashboard/API, SQLite WAL metadata, and a renewing leased queue for analysis, generation, DOCX export, and per-answer-checkpointed browser writing.
-- Canonical `[Answer Here]` markers, paragraph/table reading order, and conservative classification of blank table cells and image requests.
-- Codex CLI and configurable JSON/chat-model providers. Large CLI prompts travel over stdin, not command arguments.
-- Exact Google TXT source baselines paired with DOCX snapshots. Each replacement is checked against the entire expected exported text.
-- Paced grapheme-safe CDP typing through the pinned portable Man-Typer engine; no generated typos/previews/substitutions. Instant mode is explicit, not the dashboard default. See [typing-engine.md](docs/typing-engine.md).
-- Independent browser/writer lifecycles, persistent private browser state, bounded reconnects, browser/authentication hints, and persistent explicit dashboard preferences.
-- Read-only inspection of existing DOCX images, optional local OCR, and media-preserving DOCX export. Image/drawing/photo requests are never generated or filled.
+## Quick start (Linux VM / Docker Compose v2)
 
-## Local development
+```bash
+cp .env.example .env
+install -d -m 0700 secrets
+openssl rand -base64 24 > secrets/admin_password
+install -m 0444 /dev/null secrets/llm_api_key
+install -m 0444 /dev/null secrets/vision_api_key
+chmod 0444 secrets/admin_password
+# Configure your endpoint/model and any required key file; no fake endpoint is supplied.
+docker compose config --quiet
+docker compose up -d --build
+curl -fsS http://127.0.0.1:8080/readyz
+```
 
-Prerequisites: Python 3.11+ compatible with the pinned dependencies, Node.js 18+ for writer/tests, npm, and Make. The supplied browser supervisor requires Node.js 22; use Node.js 22 for a complete deployment.
+Open **http://127.0.0.1:8080** and use the password in your private `secrets/admin_password`. Configure reasoning in Settings or with `LLM_BASE_URL`, `LLM_MODEL`, and `LLM_API_KEY_FILE`. The containing secrets directory stays 0700; key values are never entered in the dashboard or committed. Use an SSH tunnel/VPN or authenticated HTTPS reverse proxy for remote access; enable secure cookies behind HTTPS. No control/debug port is published.
 
-```sh
+The two default services run as UID 10001 and share the stable `worksheet-filler_app_data` volume. The worker includes LibreOffice, packaged fonts and bubblewrap. **PDF preview isolation needs user/mount/network namespace support on the target host.** It fails closed instead of enabling privileged/unconfined containers. A native non-root systemd installation is also provided and exercised; see the operations guide. Docker-unavailable test environments cannot establish that a container build or namespace policy works.
+
+## Safety and migration
+
+Strict model schemas forbid arbitrary operations, invented/duplicate IDs and unknown evidence. Revision/hash checks invalidate stale approval. SQLite operations renew leases and fence durable commits against cancellation and expired owners. Output publication is staged; errors do not overwrite originals. Document strings are escaped in the dashboard. New private routes are authenticated and new writes have CSRF protection. This is not a hardened public multi-user product.
+
+The existing browser code, queue runner and auth are preserved; the old dashboard is now `/browser`, its full stack is `compose.legacy-browser.yaml`, and legacy API routes stay intact. File-first routes live under `/api/document-jobs`. The migration adds metadata rather than deleting existing jobs. Stop/drain workers and back up before upgrades or downgrades; older workers cannot process new `file_*` operations. Keep `.env`, key files, private documents and browser profiles out of Git. Never remove persistent volumes to update.
+
+Legacy HTTP `LLM_*` configuration is inherited without rewriting secrets. The old Codex CLI agent stays in legacy workflows, but the new solver intentionally requires a tool-free HTTP transport so uploaded instructions cannot gain CLI shell/file tools. Configure that endpoint explicitly if you previously used CLI-only inference.
+
+## Development and live verification
+
+```bash
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt pytest PyYAML
-npm ci --prefix services/writer --ignore-scripts
-make test
+.venv/bin/pip install -r requirements.lock pytest pyyaml ruff
+make test-core
 make lint
 make compose-config
+npm ci --prefix services/writer --ignore-scripts
+make test
 ```
 
-Unit tests create synthetic documents in temporary directories. No real worksheets, committed DOCX fixtures, Google login, or model credentials are required for these checks.
+`requirements.lock` contains the fully pinned Python dependency set. Fixtures are generated in tests; **never commit DOCX/PDF/image fixtures**. Some legacy/JS tests use Node even though the running core does not.
 
-To start the local dashboard/API:
-
-```sh
-mkdir -p runtime
-umask 077
-python3 -c "import getpass,pathlib; pathlib.Path('runtime/admin_password').write_text(getpass.getpass('Dashboard password: '))"
-APP_DATA_DIR=./runtime ADMIN_PASSWORD_FILE=./runtime/admin_password \
-  PYTHONPATH=shared/python:services/api \
-  .venv/bin/uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8080
-```
-
-In another terminal, start the operation worker with the same application-data directory and your chosen provider configuration:
-
-```sh
-APP_DATA_DIR=./runtime PYTHONPATH=shared/python:services/worker \
-  .venv/bin/python -m app.main
-```
-
-Visit `http://127.0.0.1:8080/`. Generation needs an explicitly configured provider; browser writing additionally needs the private Chromium/writer/VNC stack described in the technical guide.
-
-## Deployment and credentials
-
-- `.env.example` contains configuration names and placeholders, not credentials. Copy it to an ignored `.env` only for a private deployment.
-- Keep dashboard passwords, API keys, browser profiles, Codex credentials, source documents, and SQLite databases outside Git.
-- Bind the dashboard to loopback or a trusted private interface. Use an authenticated HTTPS reverse proxy or SSH tunnel for remote access. The application is **not hardened for direct public-Internet exposure**.
-- CDP, VNC, noVNC, and writer-control endpoints must remain private. They provide powerful access to an authenticated browser.
-- `compose.yaml` shares the browser's network namespace so control ports stay loopback-only; only the dashboard is published. Docker build/runtime testing is still required before treating it as a turnkey deployment. Do not publish raw browser-control ports.
-- See [docs/setup-proxmox.md](docs/setup-proxmox.md) for migration from the combined service and independent systemd browser/writer units. Never launch two Chromium processes against the same profile.
-
-## Known limitations — important before review or use
-
-- Automatic Google Docs placement supports exact `[Answer Here]` markers, not arbitrary blank boxes. Unanchored table cells require manual mapping.
-- Google Docs is a changing canvas-based UI. Its selectors and keyboard behavior are not a stable API; English Find controls are currently assumed.
-- Google sign-in is interactive in the server browser. This is not a cookie-import, CAPTCHA-bypass, or automated MFA system.
-- Writes are **fail-stop, not transactional**. Durable verified checkpoints and exact-state reconciliation prevent blind replay; partial/divergent text still requires restoration to a known boundary rather than guessed repair. Unsettled tasks retain the browser claim. See [durable-writing.md](docs/durable-writing.md).
-- Google TXT export remains an external dependency. Bounded HTTP 429/network/5xx retries do not guarantee availability; failed verification never becomes success.
-- Google's smart quotes/capitalization/spelling/substitution settings can alter literal text independently of Man-Typer. Configure the dedicated automation account appropriately; the app does not silently change account-wide preferences. Smart punctuation mismatches stop unverified. Literal tabs additionally require paired DOCX verification because Google TXT exports them as spaces.
-- OCR is disabled by default. Unreadable or image-only evidence must not be presented as analysed when OCR is unavailable. Vision configuration fields are not proof of an implemented vision pipeline.
-- The writer entrypoint uses Chromium `--no-sandbox` for restricted environments. Treat deployment isolation, the service account, and private control ports as essential—not equivalent to a normal Chromium sandbox.
-- Writer restarts no longer intentionally restart Chromium under the separated deployment. Updates during a write may still interrupt the active answer; recovery inspects actual state. Google may expire a persisted login independently. Do not infer reboot/session guarantees from local tests.
-
-## Verification and review
-
-See [the refinement report](docs/refinement-report.md) for current commands, actual test results, live acceptance evidence and unverified scenarios. The original public baseline passed 91 Python and 53 Node tests; those historical counts are not the current suite or evidence of complete new-architecture cloud acceptance. No test guarantees every Google Docs layout or future UI revision.
-
-For another reviewing agent, provide the repository URL and ask it to read `TECHNICAL.md`, run the local checks, and focus on the safety/limitations checklist there. Do not provide runtime credentials or real worksheets as review fixtures.
-
-See [SECURITY.md](SECURITY.md) for private-data and deployment boundaries. Third-party typing-code attribution is retained in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Run `scripts/document_smoke.py --help` for the actual HTTP upload → analyze → review → preview → approve → apply → download/reopen smoke. Default mode supplies explicit synthetic reviewed answers with no model call; `--generate` opts into real configured inference. `--resume-job ID` verifies artifacts after restart. Offline backup/restore commands and limitations are in the operations guide.

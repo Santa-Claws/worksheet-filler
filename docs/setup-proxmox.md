@@ -1,5 +1,7 @@
 # Private VM/container deployment notes
 
+> **File-first default:** use [file-first operations](file-first-operations.md) and the `hermit-documents-*` units. The notes below describe the preserved optional browser subsystem. The base API/worker no longer require its namespace or lifecycle.
+
 ## Ownership and lifecycle
 
 Prefer a dedicated Linux VM where Chromium's normal sandbox can be enabled. Restricted containers can deny its required namespaces; the supplied browser entrypoint uses `--no-sandbox`. Isolate it with a non-login service account, narrow filesystem access, and private control ports. It is not safe to treat the browser or CDP as an untrusted multi-user service.

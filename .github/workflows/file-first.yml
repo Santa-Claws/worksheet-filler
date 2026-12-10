@@ -1,0 +1,35 @@
+name: File-first and legacy regressions
+on:
+  push:
+    branches: [main, 'feat/**', 'fix/**']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install isolated renderer and fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libreoffice-writer bubblewrap util-linux fonts-liberation fonts-dejavu-core
+      - name: Install pinned dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install -r requirements.lock pytest pyyaml ruff
+          npm ci --prefix services/writer --ignore-scripts
+      - name: Test all Python and Node suites
+        run: make test
+      - name: Syntax and structural configuration checks
+        run: |
+          make lint
+          .venv/bin/ruff check shared/python/worksheet_core/file_*.py services/api/app/file_*.py tests/test_file*.py tests/deployed --select E9,F63,F7,F82
+          .venv/bin/python -c "import pathlib,yaml; yaml.safe_load(pathlib.Path('compose.yaml').read_text())"

@@ -45,7 +45,7 @@ def test_dashboard_redirects_unauthenticated_browsers_to_login(tmp_path: Path) -
 def test_dashboard_exposes_upload_and_review_controls(tmp_path: Path) -> None:
     client = TestClient(create_app(tmp_path, admin_password="correct-horse"))
     client.post("/login", data={"password": "correct-horse"})
-    page = client.get("/")
+    page = client.get("/browser")
     assert page.status_code == 200
     assert page.headers["cache-control"] == "no-store"
     assert 'id="upload-form"' in page.text
@@ -62,7 +62,7 @@ def test_dashboard_exposes_guided_google_docs_write_controls(tmp_path: Path) -> 
     client = TestClient(create_app(tmp_path, admin_password="correct-horse"))
     client.post("/login", data={"password": "correct-horse"})
 
-    page = client.get("/")
+    page = client.get("/browser")
 
     assert 'id="docs-target"' in page.text
     assert 'id="prepare-server-write"' in page.text

@@ -1,7 +1,14 @@
 PYTHON ?= .venv/bin/python
 PYTHONPATH := shared/python:services/api:tests
 
-.PHONY: test lint compose-config fixture e2e-google-docs e2e-google-docs-api
+.PHONY: test test-core test-deployed lint compose-config fixture e2e-google-docs e2e-google-docs-api
+
+test-deployed:
+	@test -n "$$DOCUMENT_TEST_URL" -a -n "$$DOCUMENT_TEST_PASSWORD_FILE" || (echo "Set DOCUMENT_TEST_URL and DOCUMENT_TEST_PASSWORD_FILE" >&2; exit 2)
+	PYTHONPATH=$(PYTHONPATH) $(PYTHON) -m pytest tests/deployed -q
+
+test-core:
+	PYTHONPATH=$(PYTHONPATH) $(PYTHON) -m pytest tests/test_file*.py -q
 
 test:
 	PYTHONPATH=$(PYTHONPATH) $(PYTHON) -m pytest tests -q
@@ -15,6 +22,8 @@ lint:
 	node --check services/writer/src/server.js
 	node --check services/writer/src/writer-tasks.js
 	node --check scripts/durable_google_docs_fixture.mjs
+	bash -n scripts/install-native.sh
+	node --check scripts/document_ui_smoke.mjs
 	bash -n services/writer/browser-entrypoint.sh
 	sh -n services/writer/entrypoint.sh
 	git diff --check

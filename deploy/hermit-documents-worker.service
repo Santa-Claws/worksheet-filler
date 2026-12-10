@@ -1,0 +1,30 @@
+[Unit]
+Description=Hermit file-first document worker (isolated installation)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hermit-documents
+Group=hermit-documents
+WorkingDirectory=/opt/hermit-document-agent
+EnvironmentFile=/etc/hermit-document-agent/service.env
+Environment=PYTHONPATH=/opt/hermit-document-agent/shared/python:/opt/hermit-document-agent/services/worker
+ExecStart=/opt/hermit-document-agent/.venv/bin/python -m app.main
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/hermit-document-agent
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target

@@ -1,108 +1,67 @@
+# File-first default: no Node, Chromium, browser profile or Google dependency.
+name: worksheet-filler
+x-provider-environment: &provider
+  APP_DATA_DIR: /data
+  APP_SECRET_DIR: /run/secrets
+  LLM_PROVIDER: ${LLM_PROVIDER:-openai-compatible}
+  LLM_BASE_URL: ${LLM_BASE_URL:-}
+  LLM_MODEL: ${LLM_MODEL:-}
+  LLM_API_KEY_FILE: /run/secrets/llm_api_key
+  REASONING_BASE_URL: ${REASONING_BASE_URL:-}
+  REASONING_MODEL: ${REASONING_MODEL:-}
+  REASONING_API_KEY_FILE: /run/secrets/llm_api_key
+  VISION_MODE: ${VISION_MODE:-off}
+  VISION_BASE_URL: ${VISION_BASE_URL:-}
+  VISION_MODEL: ${VISION_MODEL:-}
+  VISION_API_KEY_FILE: /run/secrets/vision_api_key
+  MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-52428800}
+  MAX_JOB_FILES: ${MAX_JOB_FILES:-20}
+  MAX_RENDER_PAGES: ${MAX_RENDER_PAGES:-200}
+  RENDER_TIMEOUT_SECONDS: ${RENDER_TIMEOUT_SECONDS:-120}
 services:
-  # Namespace owner: publish the dashboard, never CDP/VNC/writer controls.
-  browser:
-    build:
-      context: .
-      dockerfile: services/writer/Dockerfile
-    entrypoint: ["/app/browser-entrypoint.sh"]
-    init: true
-    restart: unless-stopped
-    stop_signal: SIGTERM
-    stop_grace_period: 120s
-    shm_size: 1gb
-    environment:
-      DISPLAY: ':99'
-      BROWSER_PROFILE_DIR: /browser-profile
-    volumes:
-      - browser_profile:/browser-profile
-    ports:
-      - "${APP_BIND_IP:-127.0.0.1}:${APP_PORT:-8080}:8080"
-    networks: [private]
-    security_opt: ["no-new-privileges:true"]
-    healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9222/json/version').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
-      interval: 5s
-      timeout: 3s
-      retries: 12
-      start_period: 20s
-
   api:
     build:
       context: .
       dockerfile: services/api/Dockerfile
+    user: '10001:10001'
     init: true
     restart: unless-stopped
-    network_mode: service:browser
-    depends_on:
-      browser:
-        condition: service_healthy
     environment:
-      APP_DATA_DIR: /data
+      <<: *provider
       ADMIN_PASSWORD_FILE: /run/secrets/admin_password
-      OCR_ENABLED: ${OCR_ENABLED:-false}
-      OCR_LANGUAGES: ${OCR_LANGUAGES:-eng}
-      VISION_ENABLED: ${VISION_ENABLED:-false}
-      VISION_PROVIDER: ${VISION_PROVIDER:-}
-      VISION_BASE_URL: ${VISION_BASE_URL:-}
-      VISION_MODEL: ${VISION_MODEL:-}
-      LLM_PROVIDER: ${LLM_PROVIDER:-openai-compatible}
-      LLM_BASE_URL: ${LLM_BASE_URL:-}
-      LLM_MODEL: ${LLM_MODEL:-}
-      LLM_API_KEY_FILE: /run/secrets/llm_api_key
+      APP_SECURE_COOKIES: ${APP_SECURE_COOKIES:-false}
+    ports:
+      - '${APP_BIND_IP:-127.0.0.1}:${APP_PORT:-8080}:8080'
     volumes:
       - app_data:/data
     secrets: [admin_password, llm_api_key, vision_api_key]
-    security_opt: ["no-new-privileges:true"]
+    security_opt: ['no-new-privileges:true']
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: ['/tmp:rw,noexec,nosuid,size=128m']
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health')"]
-      interval: 30s
+      test: ['CMD', 'python', '-c', "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/readyz')"]
+      interval: 20s
       timeout: 5s
       retries: 3
-
   worker:
     build:
       context: .
       dockerfile: services/worker/Dockerfile
+    user: '10001:10001'
     init: true
     restart: unless-stopped
-    network_mode: service:browser
-    depends_on:
-      browser:
-        condition: service_healthy
-    environment:
-      APP_DATA_DIR: /data
-      OCR_ENABLED: ${OCR_ENABLED:-false}
-      BROWSER_WRITING_MAX_TASK_SECONDS: ${BROWSER_WRITING_MAX_TASK_SECONDS:-14400}
-      LLM_PROVIDER: ${LLM_PROVIDER:-openai-compatible}
-      LLM_BASE_URL: ${LLM_BASE_URL:-}
-      LLM_MODEL: ${LLM_MODEL:-}
-      LLM_API_KEY_FILE: /run/secrets/llm_api_key
-    volumes:
-      - app_data:/data
-    secrets: [llm_api_key]
-    security_opt: ["no-new-privileges:true"]
-
-  writer:
-    build:
-      context: .
-      dockerfile: services/writer/Dockerfile
-    init: true
-    restart: unless-stopped
-    network_mode: service:browser
-    depends_on:
-      browser:
-        condition: service_healthy
     stop_grace_period: 30s
     environment:
-      WRITER_BIND_HOST: 127.0.0.1
-      WORKER_PORT: '3100'
-      TYPING_MODE: ${TYPING_MODE:-character_by_character}
-      TYPING_DELAY_MS_MIN: ${TYPING_DELAY_MS_MIN:-20}
-      TYPING_DELAY_MS_MAX: ${TYPING_DELAY_MS_MAX:-65}
-      TYPING_TYPO_RATE: ${TYPING_TYPO_RATE:-0}
-      TYPING_INTER_ANSWER_DELAY_MS: ${TYPING_INTER_ANSWER_DELAY_MS:-0}
-    security_opt: ["no-new-privileges:true"]
-
+      <<: *provider
+      WORKER_POLL_SECONDS: '1'
+    volumes:
+      - app_data:/data
+    secrets: [llm_api_key, vision_api_key]
+    security_opt: ['no-new-privileges:true']
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: ['/tmp:rw,noexec,nosuid,size=128m']
 secrets:
   admin_password:
     file: ${ADMIN_PASSWORD_SECRET_FILE:-./secrets/admin_password}
@@ -110,11 +69,6 @@ secrets:
     file: ${LLM_API_KEY_SECRET_FILE:-./secrets/llm_api_key}
   vision_api_key:
     file: ${VISION_API_KEY_SECRET_FILE:-./secrets/vision_api_key}
-
 volumes:
   app_data:
-  browser_profile:
-
-networks:
-  private:
-    driver: bridge
+    name: ${APP_VOLUME_NAME:-worksheet-filler_app_data}
